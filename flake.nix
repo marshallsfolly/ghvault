@@ -51,6 +51,8 @@
             };
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "--package=vault-app" ];
+            # Build the bundled AWS-LC and zstd, as everywhere else.
+            dontCargoUseSystemLibs = true;
             # The tests take a while, and are run before each commit.
             doCheck = false;
             nativeBuildInputs = [ pkgs.pkg-config ];
