@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "kdf": {
+    "memory_kib": 65536,
+    "passes": 3,
+    "lanes": 4,
+    "salt": "9594010b84d4e2567967c90750690f5d"
+  },
+  "passphrase": {
+    "nonce": "d56b40c92995286448c45c3b0b279f18f4d54f5bb283d83c",
+    "ciphertext": "6e8cbdd63935d1db8b6eb4a1cf7f57b9b72bfd448841d4eea5bec53ed4a4762b672e2355ca1e4bbcaee50e0de4c76b32"
+  },
+  "recovery": {
+    "nonce": "d0114c05833297ad6cd02135892360c60f103e015464815c",
+    "ciphertext": "85707fdf71567b7e8f792fd6b43155cfa315687561908846ea177b68023ff6b04e00e377a470afcc3ec86ffba58992e9"
+  }
+}

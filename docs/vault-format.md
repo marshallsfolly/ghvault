@@ -1,6 +1,7 @@
 # GHVault format, version 1
 
-Status: **draft for review**. Nothing implements this yet.
+Status: **draft**. `vault-core` implements the keys, `vault.json` and encrypted
+objects. Packing, the index and GitHub access are not written yet.
 
 ## Goals
 
@@ -30,7 +31,8 @@ attach to.
 
 1. A random 256-bit **master key** is made when the vault is created.
 2. **Passphrase:** Argon2id (64 MiB, 3 passes, 4 lanes, random 16-byte salt)
-   produces a key that encrypts the master key.
+   produces a key that encrypts the master key. The passphrase is first
+   normalised to Unicode NFC and encoded as UTF-8.
 3. **Recovery key:** a random 256-bit value shown once. HKDF-SHA256 turns it
    into a second key that also encrypts the master key.
 4. `vault.json` holds both encrypted copies, the salt, the Argon2 settings and
@@ -49,13 +51,14 @@ Assets and index segments share one layout:
 
 | Part | Bytes |
 |---|---|
-| Header: magic, version, kind, 16-byte random object id, zero padding | 64 |
+| Header: magic `GHVAULT\0` (8), version (1), kind (1: asset 1, index 2), random object id (16), zeros (38) | 64 |
 | Block 0, 1, 2, ...: up to 1 MiB of data plus a 16-byte tag | up to 1,048,592 each |
 
-- Cipher: XChaCha20-Poly1305. The nonce is the block number.
+- Cipher: XChaCha20-Poly1305. The nonce is the block number as 8
+  little-endian bytes, then 16 zero bytes.
 - The authenticated extra data is the header, the block number and a "last
   block" flag. This detects reordered, swapped and truncated blocks.
-- Only the last block may be short.
+- Only the last block may be short. An empty object has one empty block.
 - **An object id is never reused, including when an upload is retried.** A
   retry gets a new id and therefore a new key. Otherwise a source file that
   changed between attempts would encrypt different data with the same key and

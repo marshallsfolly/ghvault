@@ -15,3 +15,17 @@ unsafe_code = "deny"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Unoptimised ciphers and Argon2 make debug builds and tests painfully slow.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

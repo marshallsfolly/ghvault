@@ -1,0 +1,34 @@
+use std::fmt;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The passphrase or recovery key is wrong, or `vault.json` was altered.
+    WrongKey,
+    /// Encrypted data was altered, truncated or put in the wrong place.
+    Corrupt,
+    /// A header is malformed. The text says which part.
+    BadHeader(&'static str),
+    /// The vault or object was made by a newer version of the format.
+    UnsupportedVersion(u32),
+    /// A block or object has a length the format does not allow.
+    BadLength,
+    /// The operating system could not supply random bytes.
+    Random,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongKey => f.write_str("wrong passphrase or recovery key"),
+            Self::Corrupt => f.write_str("encrypted data is damaged or was altered"),
+            Self::BadHeader(what) => write!(f, "invalid header: {what}"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported format version {v}"),
+            Self::BadLength => f.write_str("invalid data length"),
+            Self::Random => f.write_str("no secure random numbers available"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

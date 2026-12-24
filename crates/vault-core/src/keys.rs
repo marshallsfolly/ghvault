@@ -1,0 +1,148 @@
+//! The master key and the two ways to unlock it.
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305,
+    aead::{Aead, Payload},
+};
+use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
+
+use crate::{Error, Result, hex};
+
+pub(crate) type Key = Zeroizing<[u8; 32]>;
+
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Random)?;
+    Ok(bytes)
+}
+
+fn random_key() -> Result<Key> {
+    let mut key = Key::default();
+    getrandom::fill(key.as_mut_slice()).map_err(|_| Error::Random)?;
+    Ok(key)
+}
+
+/// HKDF-SHA256 to a 256-bit key.
+pub(crate) fn derive(secret: &[u8; 32], salt: &[u8], info: &str) -> Key {
+    let mut key = Key::default();
+    Hkdf::<Sha256>::new(Some(salt), secret)
+        .expand(info.as_bytes(), key.as_mut_slice())
+        .expect("32 bytes is a valid HKDF output length");
+    key
+}
+
+/// Encrypts everything in a vault. Wiped from memory when dropped.
+pub struct MasterKey(pub(crate) Key);
+
+impl MasterKey {
+    pub(crate) fn generate() -> Result<Self> {
+        random_key().map(Self)
+    }
+}
+
+/// Unlocks a vault without the passphrase. Shown to the user once, at setup.
+pub struct RecoveryKey(Key);
+
+impl RecoveryKey {
+    pub(crate) fn generate() -> Result<Self> {
+        random_key().map(Self)
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub(crate) fn wrapping_key(&self) -> Key {
+        derive(&self.0, b"", "ghvault/v1/recovery")
+    }
+}
+
+/// Argon2id settings, stored so that they can be raised for new vaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Kdf {
+    memory_kib: u32,
+    passes: u32,
+    lanes: u32,
+    #[serde(with = "hex")]
+    salt: [u8; 16],
+}
+
+impl Kdf {
+    pub fn generate() -> Result<Self> {
+        Ok(Self {
+            memory_kib: 64 * 1024,
+            passes: 3,
+            lanes: 4,
+            salt: random()?,
+        })
+    }
+
+    pub fn derive(&self, passphrase: &str) -> Result<Key> {
+        // `vault.json` comes from the network, so do not let it demand
+        // unbounded memory or time.
+        if self.memory_kib > 1024 * 1024 || self.passes > 16 || self.lanes > 16 {
+            return Err(Error::BadHeader("key derivation settings are too high"));
+        }
+        let params = Params::new(self.memory_kib, self.passes, self.lanes, Some(32))
+            .map_err(|_| Error::BadHeader("key derivation settings"))?;
+        // Systems store accented letters in different ways. NFC makes the same
+        // passphrase give the same key on all of them.
+        let passphrase: Zeroizing<String> = Zeroizing::new(passphrase.nfc().collect());
+        let mut key = Key::default();
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(passphrase.as_bytes(), &self.salt, key.as_mut_slice())
+            .map_err(|_| Error::BadHeader("key derivation settings"))?;
+        Ok(key)
+    }
+}
+
+/// The master key, encrypted under a passphrase or recovery key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WrappedKey {
+    #[serde(with = "hex")]
+    nonce: [u8; 24],
+    #[serde(with = "hex")]
+    ciphertext: [u8; 48],
+}
+
+impl WrappedKey {
+    pub fn wrap(master: &MasterKey, key: &Key, purpose: &str) -> Result<Self> {
+        let nonce = random()?;
+        let payload = Payload {
+            msg: master.0.as_slice(),
+            aad: purpose.as_bytes(),
+        };
+        let ciphertext = XChaCha20Poly1305::new((&**key).into())
+            .encrypt((&nonce).into(), payload)
+            .expect("a 32-byte message is within the cipher's limits");
+        Ok(Self {
+            nonce,
+            ciphertext: ciphertext.try_into().expect("32 bytes plus a 16-byte tag"),
+        })
+    }
+
+    pub fn unwrap(&self, key: &Key, purpose: &str) -> Result<MasterKey> {
+        let payload = Payload {
+            msg: &self.ciphertext,
+            aad: purpose.as_bytes(),
+        };
+        let plain = XChaCha20Poly1305::new((&**key).into())
+            .decrypt((&self.nonce).into(), payload)
+            .map(Zeroizing::new)
+            .map_err(|_| Error::WrongKey)?;
+        let mut master = Key::default();
+        master.copy_from_slice(&plain);
+        Ok(MasterKey(master))
+    }
+}
