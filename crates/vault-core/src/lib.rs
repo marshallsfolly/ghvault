@@ -4,6 +4,7 @@
 
 pub mod batch;
 mod error;
+pub mod github;
 pub mod header;
 mod hex;
 pub mod index;
@@ -12,5 +13,6 @@ pub mod layout;
 pub mod object;
 pub mod read;
 pub mod segment;
+pub mod vault;
 
 pub use error::{Error, Result};

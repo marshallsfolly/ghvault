@@ -46,7 +46,7 @@ impl Store for Cloud {
 }
 
 impl Cloud {
-    fn upload(&mut self, batch: &mut Batch, asset: usize) {
+    fn upload(&mut self, batch: &Batch, asset: usize) {
         let mut reader = batch.asset(&MASTER, asset).unwrap();
         let (mut chunk, mut bytes) = (Vec::new(), Vec::new());
         while reader.next_chunk(&mut chunk).unwrap() {
@@ -59,7 +59,7 @@ impl Cloud {
     }
 
     /// Uploads a batch and returns the index changes.
-    fn store(&mut self, batch: &mut Batch) -> Vec<Change> {
+    fn store(&mut self, batch: &Batch) -> Vec<Change> {
         for asset in 0..batch.asset_count() {
             if batch.is_needed(asset) {
                 self.upload(batch, asset);
@@ -134,7 +134,7 @@ fn steady(path: &str, data: &[u8]) -> (String, Box<dyn Source>) {
 /// Stores small files in one go and returns the changes.
 fn add(cloud: &mut Cloud, files: &[(&str, &[u8])]) -> Vec<Change> {
     let files = files.iter().map(|(p, d)| steady(p, d)).collect();
-    cloud.store(&mut Batch::new(files, 4))
+    cloud.store(&Batch::new(files, 4))
 }
 
 #[test]
@@ -145,18 +145,19 @@ fn files_of_all_sizes_survive_packing_across_assets() {
         .zip(sizes)
         .map(|(i, n)| (format!("dir/{i}"), rng.bytes(n)))
         .collect();
-    let mut batch = Batch::new(files.iter().map(|(p, d)| steady(p, d)).collect(), 2);
+    let batch = Batch::new(files.iter().map(|(p, d)| steady(p, d)).collect(), 2);
     assert_eq!(batch.asset_count(), 5);
 
     let mut cloud = Cloud::default();
     let mut index = Index::default();
-    apply(&mut index, &cloud.store(&mut batch));
+    apply(&mut index, &cloud.store(&batch));
     assert!(batch.failures().is_empty());
     assert_eq!(file(&index, "dir/2").extents.len(), 3);
     for (path, data) in &files {
         assert!(cloud.read(&index, path) == *data, "{path}");
     }
-    assert!(index.assets().all(|(_, a)| a.live == a.len));
+    let live: u64 = index.assets().map(|(_, a)| a.live).sum();
+    assert_eq!(live, sizes.iter().sum::<usize>() as u64);
 }
 
 #[test]
@@ -166,7 +167,7 @@ fn partial_reads_match_and_fetch_only_what_they_need() {
     let mut cloud = Cloud::default();
     let mut index = Index::default();
     let files = vec![steady("pad", &rng.bytes(1000)), steady("big", &data)];
-    apply(&mut index, &cloud.store(&mut Batch::new(files, 2)));
+    apply(&mut index, &cloud.store(&Batch::new(files, 2)));
     let big = file(&index, "big");
 
     let mut ranges = vec![0..0, 0..1, big.size - 1..big.size, 0..big.size];
@@ -202,10 +203,10 @@ fn thousands_of_tiny_files_share_one_asset() {
             (format!("notes/{i}.txt"), rng.bytes(len as usize))
         })
         .collect();
-    let mut batch = Batch::new(files.iter().map(|(p, d)| steady(p, d)).collect(), 2047);
+    let batch = Batch::new(files.iter().map(|(p, d)| steady(p, d)).collect(), 2047);
     assert_eq!(batch.asset_count(), 1);
     let mut cloud = Cloud::default();
-    let changes = cloud.store(&mut batch);
+    let changes = cloud.store(&batch);
 
     // Restore from the encrypted segments alone, as on a new computer.
     let (segments, _) = segment::append(&MASTER, None, &changes).unwrap();
@@ -231,7 +232,7 @@ fn a_file_that_changes_is_left_out_and_its_neighbours_are_kept() {
     let mut rng = Rng(4);
     let (before, moving, after) = (rng.bytes(1000), rng.bytes(3 * MIB), rng.bytes(2000));
     // The first check is at planning and the second at the end of asset 0.
-    let mut batch = Batch::new(
+    let batch = Batch::new(
         vec![
             steady("before", &before),
             fake("moving", &moving, 2),
@@ -241,7 +242,7 @@ fn a_file_that_changes_is_left_out_and_its_neighbours_are_kept() {
     );
     let mut cloud = Cloud::default();
     let mut index = Index::default();
-    let changes = cloud.store(&mut batch);
+    let changes = cloud.store(&batch);
     apply(&mut index, &changes);
 
     assert_eq!(paths(&index), ["after", "before"]);
@@ -263,7 +264,7 @@ fn files_on_disk_are_read_and_checked() {
     let disk = |name: &str| -> (String, Box<dyn Source>) {
         (name.to_owned(), Box::new(DiskFile(dir.join(name))))
     };
-    let mut batch = Batch::new(
+    let batch = Batch::new(
         vec![
             disk("shrinks"),
             disk("kept"),
@@ -276,7 +277,7 @@ fn files_on_disk_are_read_and_checked() {
 
     let mut cloud = Cloud::default();
     let mut index = Index::default();
-    apply(&mut index, &cloud.store(&mut batch));
+    apply(&mut index, &cloud.store(&batch));
     assert_eq!(paths(&index), ["kept"]);
     assert_eq!(cloud.read(&index, "kept"), b"kept");
     let failed: Vec<_> = batch.failures().into_iter().map(|f| f.path).collect();
@@ -286,7 +287,7 @@ fn files_on_disk_are_read_and_checked() {
 #[test]
 fn retries_get_new_ids_and_progress_can_be_saved_part_way() {
     let data = Rng(5).bytes(2 * MIB);
-    let mut batch = Batch::new(vec![steady("early", b"hi"), steady("late", &data)], 1);
+    let batch = Batch::new(vec![steady("early", b"hi"), steady("late", &data)], 1);
     let mut cloud = Cloud::default();
 
     let mut dropped = batch.asset(&MASTER, 0).unwrap();
@@ -295,16 +296,16 @@ fn retries_get_new_ids_and_progress_can_be_saved_part_way() {
     assert!(dropped.finish().is_err());
 
     let mut index = Index::default();
-    cloud.upload(&mut batch, 0);
+    cloud.upload(&batch, 0);
     assert!(!cloud.assets.contains_key(&dropped_id));
     apply(&mut index, &batch.take_changes(1));
     assert_eq!(paths(&index), ["early"]);
 
-    cloud.upload(&mut batch, 2);
+    cloud.upload(&batch, 2);
     apply(&mut index, &batch.take_changes(1));
     assert_eq!(paths(&index), ["early"]);
 
-    cloud.upload(&mut batch, 1);
+    cloud.upload(&batch, 1);
     apply(&mut index, &batch.take_changes(1));
     assert!(cloud.read(&index, "late") == data);
     assert!(batch.take_changes(1).is_empty());
@@ -319,7 +320,7 @@ fn moving_replacing_and_removing_track_unused_space() {
         &add(&mut cloud, &[("a/x", b"one"), ("a/b/y", b"four")]),
     );
     let (id, asset) = index.assets().next().unwrap();
-    assert_eq!((asset.len, asset.live), (7, 7));
+    assert_eq!((asset.len, asset.live), (4096, 7));
 
     let mv = |from: &str, to: &str| Change::Move {
         from: from.into(),

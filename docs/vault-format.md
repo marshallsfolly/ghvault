@@ -1,7 +1,8 @@
 # GHVault format, version 1
 
 Status: **draft**. `vault-core` implements everything here except thumbnails,
-compaction and GitHub access.
+compaction, offering to clean up unreferenced assets, and recovering from the
+`index` release if the git branch is lost.
 
 ## Goals
 
@@ -13,8 +14,8 @@ compaction and GitHub access.
   everything on a new computer.
 
 GitHub can still see the number and size of assets, when they were uploaded,
-and which byte ranges are downloaded. Asset sizes are exact, so a batch holding
-a single file reveals that file's size.
+and which byte ranges are downloaded. Asset sizes are rounded up, so
+they only hint at the size of a file that was uploaded on its own.
 
 ## Where things live
 
@@ -78,17 +79,23 @@ folder's thumbnails can be fetched with few requests.
 To read bytes from a file, find the extent, divide the offset by 1 MiB to get
 the block range, and send one HTTP range request for those blocks.
 
+The last asset of a batch is filled up with zeros to one of a small set of sizes
+(the Padmé scheme), which adds at most about 12%, less for larger assets. An
+asset holds at least 4 KiB. A full asset needs no rounding.
+
 ## Index
 
 - Each batch adds one segment containing only its changes, compressed with zstd
   and then encrypted.
-- When the segments outgrow the last full snapshot, a new snapshot replaces
-  them. Index upload cost therefore stays proportional to what changed.
+- When the segments outgrow the last full snapshot, or there are 64 of them, a
+  new snapshot replaces them. Index upload cost therefore stays proportional to
+  what changed.
 - A segment is at most 16 MiB. Larger changes use several.
-- Updating the branch is a non-forced ref update. If another computer committed
-  first, GitHub rejects it, and the app merges and tries again.
-- The app remembers the last commit it saw and refuses an index that does not
-  descend from it, which detects an old index being served.
+- Saving is one GraphQL `createCommitOnBranch` request that names the commit it
+  expects to follow. If another computer committed first, GitHub rejects it, and
+  the app merges and tries again.
+- The app remembers the newest segment it saw and refuses an index without it,
+  which detects an old index being served.
 
 ### Segment contents
 
@@ -157,6 +164,11 @@ which is far beyond most connections. Many tiny batches are the real risk.
 2. Compare each result with the size and digest GitHub reports.
 3. Commit the index segment, then copy it to the `index` release.
 4. Only now show the files as stored.
+
+Every retry of an upload uses a new object id. If the reply to a save is lost,
+the app looks at the branch to see whether it worked before trying again. Files
+that were uploaded but could not be added to the index are kept for the next
+save while the app is running.
 
 A failure before step 3 leaves unreferenced assets but never a broken file.
 Unreferenced assets older than 7 days are offered for clean-up.

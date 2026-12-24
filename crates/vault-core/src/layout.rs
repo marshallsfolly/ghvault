@@ -31,6 +31,21 @@ pub fn data_len(stored_len: u64) -> Option<u64> {
     (self::stored_len(data) == Some(stored_len)).then_some(data)
 }
 
+/// Rounds an asset's size up so that it only hints at how much is inside.
+///
+/// This is the Padmé scheme: it leaves few distinct sizes and adds at most
+/// about 12%, less for larger assets. Tiny assets all become 4 KiB.
+pub fn padded_len(data_len: u64) -> u64 {
+    if data_len == 0 {
+        return 0;
+    }
+    let len = data_len.max(4096);
+    let exponent = len.ilog2();
+    let keep = exponent.ilog2() + 1;
+    let unit = 1u64 << (exponent - keep);
+    len.next_multiple_of(unit).min(MAX_DATA.max(data_len))
+}
+
 /// The blocks to fetch in order to read a range of an object's plaintext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockSpan {
@@ -75,6 +90,21 @@ mod tests {
         for len in [0, 1, b - 1, b, b + 1, 2 * b - 1, 2 * b, 2 * b + 1, MAX_DATA] {
             assert_eq!(data_len(stored_len(len).unwrap()), Some(len));
         }
+    }
+
+    #[test]
+    fn padding_hides_sizes_at_little_cost() {
+        assert_eq!(padded_len(0), 0);
+        assert_eq!(padded_len(1), 4096);
+        assert_eq!(padded_len(MAX_DATA), MAX_DATA);
+        assert_eq!(padded_len(MAX_DATA - 1), MAX_DATA);
+        let mut sizes = std::collections::BTreeSet::new();
+        for len in (4096..4 * BLOCK_DATA).step_by(997) {
+            let padded = padded_len(len);
+            assert!(padded >= len && padded as f64 <= len as f64 * 1.12, "{len}");
+            sizes.insert(padded);
+        }
+        assert!(sizes.len() < 250, "{} distinct sizes", sizes.len());
     }
 
     #[test]

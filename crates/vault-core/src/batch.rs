@@ -9,6 +9,10 @@ use std::{
     fs, io,
     ops::Range,
     path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -80,23 +84,24 @@ struct Item {
     stamp: Stamp,
     /// Where it sits in the batch's bytes, counted across all assets.
     span: Range<u64>,
-    failed: Option<String>,
-    reported: bool,
+    failed: OnceLock<String>,
+    reported: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-struct Stored {
-    id: ObjectId,
-    reported: bool,
+#[derive(Default)]
+struct Slot {
+    stored: OnceLock<ObjectId>,
+    reported: AtomicBool,
 }
 
+/// Can be shared between threads that each upload a different asset.
 pub struct Batch {
     items: Vec<Item>,
     rejected: Vec<Failure>,
     /// Plaintext bytes per asset, except perhaps the last.
     capacity: u64,
     total: u64,
-    stored: Vec<Option<Stored>>,
+    slots: Vec<Slot>,
 }
 
 impl Batch {
@@ -118,8 +123,8 @@ impl Batch {
                         source,
                         stamp,
                         span: total..end,
-                        failed: None,
-                        reported: false,
+                        failed: OnceLock::new(),
+                        reported: AtomicBool::new(false),
                     });
                     total = end;
                 }
@@ -135,17 +140,28 @@ impl Batch {
             rejected,
             capacity,
             total,
-            stored: vec![None; assets],
+            slots: (0..assets).map(|_| Slot::default()).collect(),
         }
     }
 
     pub fn asset_count(&self) -> usize {
-        self.stored.len()
+        self.slots.len()
+    }
+
+    /// Plaintext bytes of all the files together.
+    pub fn total(&self) -> u64 {
+        self.total
     }
 
     fn asset_span(&self, asset: usize) -> Range<u64> {
         let start = asset as u64 * self.capacity;
         start..(start + self.capacity).min(self.total)
+    }
+
+    /// Size of an asset's contents. Only the last one needs rounding up.
+    fn asset_len(&self, asset: usize) -> u64 {
+        let span = self.asset_span(asset);
+        layout::padded_len(span.end - span.start).min(self.capacity)
     }
 
     /// The first item with bytes at or after `position`.
@@ -159,17 +175,17 @@ impl Batch {
         self.items[self.item_at(span.start)..]
             .iter()
             .take_while(|i| i.span.start < span.end)
-            .any(|i| i.failed.is_none() && !i.span.is_empty())
+            .any(|i| i.failed.get().is_none() && !i.span.is_empty())
     }
 
     /// Starts producing an asset. Each call gives it a new id, so call this
     /// again to retry a failed upload.
     pub fn asset(&self, master: &MasterKey, asset: usize) -> Result<AssetReader<'_>> {
-        if asset >= self.stored.len() {
+        if asset >= self.slots.len() {
             return Err(Error::BadLength);
         }
         let span = self.asset_span(asset);
-        let sealer = Sealer::new(master, Kind::Asset, span.end - span.start)?;
+        let sealer = Sealer::new(master, Kind::Asset, self.asset_len(asset))?;
         Ok(AssetReader {
             batch: self,
             asset,
@@ -184,37 +200,32 @@ impl Batch {
     }
 
     /// Records that an asset is safely stored.
-    pub fn complete(&mut self, sent: Sent) {
+    pub fn complete(&self, sent: Sent) {
         for (item, reason) in sent.failed {
-            self.items[item].failed.get_or_insert(reason);
+            self.items[item].failed.get_or_init(|| reason);
         }
-        self.stored[sent.asset] = Some(Stored {
-            id: sent.id,
-            reported: false,
-        });
+        self.slots[sent.asset].stored.get_or_init(|| sent.id);
     }
 
     /// Index changes for whatever has become fully stored since the last call.
-    pub fn take_changes(&mut self, added: i64) -> Vec<Change> {
+    pub fn take_changes(&self, added: i64) -> Vec<Change> {
         let mut changes = Vec::new();
-        for asset in 0..self.stored.len() {
-            let span = self.asset_span(asset);
-            if let Some(stored) = &mut self.stored[asset]
-                && !stored.reported
+        for (asset, slot) in self.slots.iter().enumerate() {
+            if let Some(id) = slot.stored.get()
+                && !slot.reported.swap(true, Ordering::Relaxed)
             {
-                stored.reported = true;
                 changes.push(Change::AddAsset {
-                    id: stored.id,
-                    len: span.end - span.start,
+                    id: *id,
+                    len: self.asset_len(asset),
                 });
             }
         }
-        for item in &mut self.items {
-            if item.reported || item.failed.is_some() {
+        for item in &self.items {
+            if item.reported.load(Ordering::Relaxed) || item.failed.get().is_some() {
                 continue;
             }
-            if let Some(extents) = extents(&item.span, self.capacity, &self.stored) {
-                item.reported = true;
+            if let Some(extents) = extents(&item.span, self.capacity, &self.slots) {
+                item.reported.store(true, Ordering::Relaxed);
                 changes.push(Change::Put {
                     path: item.path.clone(),
                     entry: Entry::File(File {
@@ -233,7 +244,7 @@ impl Batch {
         let failed = self.items.iter().filter_map(|i| {
             Some(Failure {
                 path: i.path.clone(),
-                reason: i.failed.clone()?,
+                reason: i.failed.get()?.clone(),
             })
         });
         self.rejected.iter().cloned().chain(failed).collect()
@@ -241,14 +252,14 @@ impl Batch {
 }
 
 /// Where a file's bytes are, or `None` if some of them are not stored yet.
-fn extents(span: &Range<u64>, capacity: u64, stored: &[Option<Stored>]) -> Option<Vec<Extent>> {
+fn extents(span: &Range<u64>, capacity: u64, slots: &[Slot]) -> Option<Vec<Extent>> {
     let mut extents = Vec::new();
     let mut position = span.start;
     while position < span.end {
         let asset = position / capacity;
         let end = span.end.min((asset + 1) * capacity);
         extents.push(Extent {
-            asset: stored[asset as usize]?.id,
+            asset: *slots[asset as usize].stored.get()?,
             offset: position % capacity,
             len: end - position,
         });
@@ -284,8 +295,7 @@ impl AssetReader<'_> {
 
     /// Exact number of bytes the chunks will add up to.
     pub fn stored_len(&self) -> u64 {
-        let span = self.batch.asset_span(self.asset);
-        layout::stored_len(span.end - span.start).expect("an asset's span fits in an asset")
+        layout::stored_len(self.batch.asset_len(self.asset)).expect("sized to fit in an asset")
     }
 
     /// Replaces `chunk` with the next bytes to send. Returns false when done.
@@ -306,6 +316,11 @@ impl AssetReader<'_> {
         chunk.resize(len, 0);
         let mut rest = chunk.as_mut_slice();
         while !rest.is_empty() {
+            if self.position == self.end {
+                // Padding, which no file refers to.
+                rest.fill(0);
+                break;
+            }
             let item = &self.batch.items[self.item];
             let part_end = item.span.end.min(self.end);
             let len = (part_end - self.position).min(rest.len() as u64) as usize;
@@ -322,7 +337,7 @@ impl AssetReader<'_> {
     }
 
     fn item_failed(&self) -> bool {
-        self.batch.items[self.item].failed.is_some()
+        self.batch.items[self.item].failed.get().is_some()
             || self.failed.last().is_some_and(|(i, _)| *i == self.item)
     }
 

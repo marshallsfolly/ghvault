@@ -42,8 +42,11 @@ pub struct Segment {
 
 /// Whether to save a snapshot rather than let the log grow. Keeps the total
 /// uploaded for the index proportional to what changed.
-pub fn snapshot_is_due(snapshot_bytes: u64, log_bytes: u64) -> bool {
-    log_bytes > snapshot_bytes.max(256 * 1024)
+///
+/// The count matters too, because opening a vault on a new computer takes one
+/// request per segment.
+pub fn snapshot_is_due(snapshot_bytes: u64, log_bytes: u64, log_segments: usize) -> bool {
+    log_segments >= 64 || log_bytes > snapshot_bytes.max(256 * 1024)
 }
 
 /// Encrypts changes to follow `head`. All the segments must be stored together.

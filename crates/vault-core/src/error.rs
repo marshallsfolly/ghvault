@@ -23,6 +23,20 @@ pub enum Error {
     RolledBack,
     /// Reading or writing failed.
     Io(String),
+    /// GitHub could not be reached, or the connection broke.
+    Offline(String),
+    /// GitHub refused a request.
+    Http { status: u16, message: String },
+    /// GitHub kept limiting requests for longer than we were willing to wait.
+    RateLimited,
+    /// The GitHub login has expired or was revoked.
+    SignedOut,
+    /// The user cancelled.
+    Cancelled,
+    /// The repository has no vault in it.
+    NoVault,
+    /// The repository already has a vault in it.
+    VaultExists,
     /// The operating system could not supply random bytes.
     Random,
 }
@@ -39,6 +53,13 @@ impl fmt::Display for Error {
             Self::Conflict => f.write_str("the change does not fit the current vault"),
             Self::RolledBack => f.write_str("the vault index is older than expected"),
             Self::Io(why) => f.write_str(why),
+            Self::Offline(why) => write!(f, "cannot reach GitHub: {why}"),
+            Self::Http { status, message } => write!(f, "GitHub error {status}: {message}"),
+            Self::RateLimited => f.write_str("GitHub is limiting requests, try again later"),
+            Self::SignedOut => f.write_str("signed out of GitHub"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::NoVault => f.write_str("this repository has no vault"),
+            Self::VaultExists => f.write_str("this repository already has a vault"),
             Self::Random => f.write_str("no secure random numbers available"),
         }
     }
