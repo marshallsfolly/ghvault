@@ -1,0 +1,533 @@
+import { ScrollView } from "std-widgets.slint";
+import { App } from "app.slint";
+import { Theme } from "theme.slint";
+import { Body, Button, ButtonKind, CheckRow, Field, Note, Title } from "controls.slint";
+
+component PageLayout inherits VerticalLayout {
+    alignment: center;
+    spacing: 20px;
+
+    @children
+
+    if App.problem != "": Note {
+        text: App.problem;
+        color: Theme.warning;
+        font-weight: 500;
+        accessible-role: text;
+        accessible-label: "Problem: " + self.text;
+    }
+}
+
+// Off screen. Text can only be put on the clipboard through a text input.
+component Clipboard inherits TextInput {
+    public function put(value: string) {
+        self.text = value;
+        self.select-all();
+        self.copy();
+        self.text = "";
+    }
+
+    visible: false;
+    width: 0px;
+    height: 0px;
+}
+
+export component ConnectPage inherits PageLayout {
+    Title {
+        text: "Cold storage in your own GitHub";
+    }
+
+    Body {
+        text: "GHVault encrypts your files on this computer and keeps them in a private repository that only you control.";
+    }
+
+    Button {
+        text: "Connect GitHub";
+        clicked => {
+            App.connect();
+        }
+    }
+
+    Note {
+        text: "Keep another copy of anything you can't replace. GitHub can limit or suspend accounts for excessive use.";
+    }
+}
+
+export component CodePage inherits PageLayout {
+    property <bool> opened;
+
+    clipboard := Clipboard { }
+
+    Title {
+        text: "Enter this code on GitHub";
+    }
+
+    Rectangle {
+        height: 96px;
+        border-radius: Theme.radius;
+        background: Theme.side;
+
+        Text {
+            text: App.code;
+            color: Theme.ink;
+            font-size: 40px;
+            font-weight: 600;
+            letter-spacing: 3px;
+        }
+    }
+
+    Button {
+        text: root.opened ? "Open GitHub again" : "Copy code and open GitHub";
+        clicked => {
+            clipboard.put(App.code);
+            Platform.open-url(App.code-address);
+            root.opened = true;
+        }
+    }
+
+    Note {
+        text: "Or go to " + App.code-address + " on any device and type the code. Approve GHVault Cold Storage, and this page moves on by itself.";
+    }
+
+    Button {
+        text: "Cancel";
+        kind: ButtonKind.quiet;
+        clicked => {
+            App.cancel-connect();
+        }
+    }
+}
+
+export component ReposPage inherits PageLayout {
+    Title {
+        text: App.repos.length == 0 ? "Give your vault a home" : "Choose a repository";
+    }
+
+    if App.repos.length == 0: VerticalLayout {
+        spacing: 20px;
+
+        Body {
+            text: "Create an empty private repository, then let GHVault use that one repository and nothing else.";
+        }
+
+        Button {
+            text: "1. Create a private repository";
+            kind: ButtonKind.outline;
+            clicked => {
+                Platform.open-url("https://github.com/new?name=my-vault&visibility=private");
+            }
+        }
+
+        Button {
+            text: "2. Give GHVault access to it";
+            kind: ButtonKind.outline;
+            clicked => {
+                Platform.open-url(App.install-url);
+            }
+        }
+    }
+
+    if App.repos.length > 0: VerticalLayout {
+        spacing: 20px;
+
+        if App.repos.length > 1: VerticalLayout {
+            spacing: 4px;
+
+            Body {
+                color: Theme.warning;
+                text: "GHVault can reach \{App.repos.length} repositories, but it only needs the one that holds your vault.";
+            }
+
+            Button {
+                text: "Limit access on GitHub";
+                kind: ButtonKind.quiet;
+                align: left;
+                clicked => {
+                    Platform.open-url(App.install-url);
+                }
+            }
+        }
+
+        ScrollView {
+            height: min(App.repos.length * 56px, 336px);
+
+            VerticalLayout {
+                alignment: start;
+                padding-right: 8px;
+                spacing: 4px;
+
+                for repo in App.repos: row := Rectangle {
+                    accessible-role: button;
+                    accessible-label: repo.private ? repo.name : repo.name + ", public, cannot be used";
+                    accessible-enabled: repo.private;
+                    accessible-action-default => {
+                        if (repo.private) {
+                            App.choose-repo(repo.name);
+                        }
+                    }
+                    height: 52px;
+                    border-radius: Theme.radius;
+                    border-width: focus.has-focus ? 2px : 0px;
+                    border-color: Theme.accent;
+                    background: touch.has-hover && repo.private ? Theme.selected : Theme.side;
+
+                    focus := FocusScope {
+                        enabled: repo.private;
+                        key-pressed(event) => {
+                            if (event.text == " " || event.text == Key.Return) {
+                                App.choose-repo(repo.name);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    touch := TouchArea {
+                        enabled: repo.private;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            App.choose-repo(repo.name);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 12px;
+
+                        Text {
+                            text: repo.name;
+                            color: repo.private ? Theme.ink : Theme.muted;
+                            font-size: 15px;
+                            font-weight: 500;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        if !repo.private: Text {
+                            text: "Public, can't be used";
+                            color: Theme.muted;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if App.repos.length == 0: Note {
+        text: "If your browser doesn't open, go to github.com/new, then to " + App.install-url;
+    }
+
+    Button {
+        text: "Check again";
+        kind: App.repos.length == 0 ? ButtonKind.primary : ButtonKind.quiet;
+        clicked => {
+            App.list-repos();
+        }
+    }
+}
+
+export component NewPassphrasePage inherits PageLayout {
+    property <float> strength: App.strength(passphrase.text);
+    property <bool> strong: strength >= 1;
+    property <bool> matches: passphrase.text == repeated.text;
+    property <bool> shown;
+    property <bool> suggested;
+
+    function submit() {
+        if (root.strong && root.matches) {
+            App.create-vault(passphrase.text);
+        }
+    }
+
+    forward-focus: passphrase;
+
+    clipboard := Clipboard { }
+
+    Title {
+        text: "Choose a passphrase";
+    }
+
+    Body {
+        text: "It encrypts everything in " + App.repo + ". Nobody can reset it for you, not even us.";
+    }
+
+    passphrase := Field {
+        label: "Passphrase";
+        hidden: !root.shown;
+        edited => {
+            root.suggested = false;
+        }
+        accepted => {
+            repeated.focus();
+        }
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+
+        Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.line;
+
+            Rectangle {
+                x: 0px;
+                width: parent.width * root.strength;
+                border-radius: 2px;
+                background: root.strong ? Theme.accent : Theme.muted;
+                animate width { duration: Theme.quick; easing: ease-out; }
+            }
+        }
+
+        Note {
+            text: root.suggested ? "Copied. Save it in your password manager, then type or paste it below."
+                : passphrase.text == "" ? "Several unrelated words work well."
+                : root.strong ? "Strong enough."
+                : "Too easy to guess. Add another word or two.";
+        }
+    }
+
+    repeated := Field {
+        label: "Repeat passphrase";
+        hidden: !root.shown;
+        accepted => {
+            root.submit();
+        }
+    }
+
+    Button {
+        text: repeated.text != "" && !root.matches ? "The passphrases differ" : "Create vault";
+        enabled: root.strong && root.matches;
+        clicked => {
+            root.submit();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 24px;
+        alignment: center;
+
+        Button {
+            text: "Suggest one";
+            kind: ButtonKind.quiet;
+            clicked => {
+                passphrase.text = App.suggest();
+                repeated.text = "";
+                clipboard.put(passphrase.text);
+                root.suggested = true;
+                root.shown = true;
+                repeated.focus();
+            }
+        }
+
+        Button {
+            text: root.shown ? "Hide" : "Show";
+            kind: ButtonKind.quiet;
+            clicked => {
+                root.shown = !root.shown;
+            }
+        }
+
+        Button {
+            text: "Back";
+            kind: ButtonKind.quiet;
+            clicked => {
+                App.change-repo();
+            }
+        }
+    }
+}
+
+export component RecoveryKeyPage inherits PageLayout {
+    property <bool> copied;
+
+    clipboard := Clipboard { }
+
+    Title {
+        text: "Save your recovery key";
+    }
+
+    Body {
+        text: "If you forget your passphrase, this is the only way back in. It is shown just this once.";
+    }
+
+    Rectangle {
+        border-radius: Theme.radius;
+        background: Theme.side;
+
+        VerticalLayout {
+            padding: 20px;
+
+            Text {
+                text: App.recovery-key;
+                color: Theme.ink;
+                font-size: 18px;
+                font-weight: 500;
+                letter-spacing: 1px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                accessible-role: text;
+                accessible-label: "Recovery key: " + self.text;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+
+        Button {
+            horizontal-stretch: 1;
+            text: App.key-file != "" ? "Saved" : "Save to a file";
+            kind: ButtonKind.outline;
+            enabled: App.key-file == "";
+            clicked => {
+                App.save-recovery-key(App.repo, App.recovery-key);
+            }
+        }
+
+        Button {
+            horizontal-stretch: 1;
+            text: root.copied ? "Copied" : "Copy";
+            kind: ButtonKind.outline;
+            clicked => {
+                clipboard.put(App.recovery-key);
+                root.copied = true;
+            }
+        }
+    }
+
+    if App.key-file != "": Note {
+        text: "Saved to " + App.key-file + ". Move it somewhere away from this computer.";
+    }
+
+    confirmed := CheckRow {
+        text: "I have stored it somewhere safe";
+    }
+
+    Button {
+        text: "Continue";
+        enabled: confirmed.checked;
+        clicked => {
+            App.recovery-key-saved();
+        }
+    }
+}
+
+export component UnlockPage inherits PageLayout {
+    property <bool> use-recovery-key;
+
+    function submit() {
+        if (key.text == "") {
+            return;
+        }
+        if (root.use-recovery-key) {
+            App.unlock-with-recovery-key(key.text);
+        } else {
+            App.unlock(key.text);
+        }
+    }
+
+    forward-focus: key;
+
+    Title {
+        text: "Your vault is locked";
+    }
+
+    Body {
+        text: App.repo + ". Your passphrase never leaves this computer.";
+    }
+
+    key := Field {
+        label: root.use-recovery-key ? "Recovery key" : "Passphrase";
+        hidden: !root.use-recovery-key;
+        accepted => {
+            root.submit();
+        }
+    }
+
+    Button {
+        text: "Unlock vault";
+        enabled: key.text != "";
+        clicked => {
+            root.submit();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 24px;
+        alignment: center;
+
+        Button {
+            text: root.use-recovery-key ? "Use passphrase" : "Use recovery key";
+            kind: ButtonKind.quiet;
+            clicked => {
+                key.text = "";
+                root.use-recovery-key = !root.use-recovery-key;
+                key.focus();
+            }
+        }
+
+        Button {
+            text: "Other repository";
+            kind: ButtonKind.quiet;
+            clicked => {
+                App.change-repo();
+            }
+        }
+
+        Button {
+            text: "Sign out";
+            kind: ButtonKind.quiet;
+            clicked => {
+                App.sign-out();
+            }
+        }
+    }
+
+    init => {
+        key.focus();
+    }
+}
+
+// Stands in until the file browser is built.
+export component OpenPage inherits PageLayout {
+    Title {
+        text: "Your vault is open";
+    }
+
+    Body {
+        text: App.repo + "\n" + App.summary;
+    }
+
+    Button {
+        text: "Lock vault";
+        clicked => {
+            App.lock();
+        }
+    }
+}
+
+export component BusyPage inherits PageLayout {
+    Title {
+        text: App.busy;
+    }
+
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line;
+        clip: true;
+
+        Rectangle {
+            property <float> phase: Math.mod(animation-tick() / 1ms, 1400) / 1400;
+            x: (parent.width + self.width) * phase - self.width;
+            width: parent.width * 30%;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+}

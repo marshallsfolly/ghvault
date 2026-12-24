@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     keys::{Kdf, MasterKey, RecoveryKey, WrappedKey},
+    vault::Unlock,
 };
 
 const VERSION: u32 = 1;
@@ -51,6 +52,13 @@ impl VaultHeader {
         self.passphrase = WrappedKey::wrap(master, &kdf.derive(passphrase)?, PASSPHRASE)?;
         self.kdf = kdf;
         Ok(())
+    }
+
+    pub fn open(&self, unlock: Unlock<'_>) -> Result<MasterKey> {
+        match unlock {
+            Unlock::Passphrase(passphrase) => self.unlock(passphrase),
+            Unlock::RecoveryKey(key) => self.unlock_with_recovery_key(key),
+        }
     }
 
     pub fn to_json(&self) -> String {

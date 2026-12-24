@@ -1,0 +1,20 @@
+import { Palette } from "std-widgets.slint";
+import "fonts/InterVariable.ttf";
+
+export global Theme {
+    property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> background: dark ? #0b1319 : #f8fbfc;
+    out property <color> side: dark ? #101b23 : #e9f1f4;
+    out property <color> line: dark ? #24343f : #cfdce2;
+    out property <color> ink: dark ? #e9f1f5 : #0d1d26;
+    out property <color> muted: dark ? #94a9b5 : #4d626e;
+    out property <color> accent: dark ? #83d6f6 : #0a6d94;
+    out property <color> on-accent: dark ? #06222e : #ffffff;
+    out property <color> selected: dark ? #1b2b36 : #d6e5eb;
+    out property <color> cell: dark ? #2f4b5c : #a9c3cf;
+    out property <color> warning: dark ? #ffb4a2 : #a3341a;
+
+    out property <length> radius: 8px;
+    out property <duration> quick: 150ms;
+}

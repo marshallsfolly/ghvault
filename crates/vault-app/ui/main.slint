@@ -1,23 +1,93 @@
-import { AboutSlint, Palette, VerticalBox } from "std-widgets.slint";
+import { AboutSlint, Palette } from "std-widgets.slint";
+import { App, Page, Repo } from "app.slint";
+import { Theme } from "theme.slint";
+import {
+    BusyPage, CodePage, ConnectPage, NewPassphrasePage, OpenPage, RecoveryKeyPage, ReposPage,
+    UnlockPage
+} from "pages.slint";
 
-// Placeholder window. The AboutSlint credit is required by Slint's
-// royalty-free licence and must stay reachable in the finished app.
+export { App, Page, Repo }
+
+// The vault as a field of sealed blocks, which light up once it is open.
+component SealedBlocks inherits Rectangle {
+    in property <bool> open;
+    property <length> pitch: max(root.width / 9.5, root.height / 9.5);
+
+    clip: true;
+
+    for i in 100: Rectangle {
+        x: Math.mod(i, 10) * root.pitch;
+        y: floor(i / 10) * root.pitch - root.pitch / 4;
+        width: root.pitch - 10px;
+        height: root.pitch - 10px;
+        border-radius: Theme.radius;
+        background: root.open ? Theme.accent : Theme.cell;
+        opacity: 0.3 + Math.mod(i * 37, 11) / 16;
+        animate background { duration: Theme.quick; delay: Math.mod(i, 10) * 25ms; }
+    }
+}
+
 export component MainWindow inherits Window {
+    in-out property <ColorScheme> color-scheme <=> Palette.color-scheme;
+
     title: "GHVault";
     preferred-width: 1280px;
     preferred-height: 800px;
-    background: Palette.background;
+    min-width: 560px;
+    min-height: 640px;
+    background: Theme.background;
+    default-font-family: "Inter Variable";
+    default-font-size: 15px;
 
-    VerticalBox {
-        alignment: center;
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
 
-        Text {
-            text: "GHVault";
-            font-size: 44px;
-            font-weight: 600;
-            horizontal-alignment: center;
+        VerticalLayout {
+            width: root.width < 1000px ? root.width : 520px;
+            padding-left: 64px;
+            padding-right: 64px;
+            padding-top: 32px;
+            padding-bottom: 24px;
+            spacing: 16px;
+
+            Text {
+                text: "GHVault";
+                color: Theme.ink;
+                font-size: 18px;
+                font-weight: 600;
+                vertical-stretch: 0;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+
+                if App.page == Page.busy: BusyPage { }
+                if App.page == Page.connect: ConnectPage { }
+                if App.page == Page.code: CodePage { }
+                if App.page == Page.repos: ReposPage { }
+                if App.page == Page.new-passphrase: NewPassphrasePage { }
+                if App.page == Page.recovery-key: RecoveryKeyPage { }
+                if App.page == Page.unlock: UnlockPage { }
+                if App.page == Page.open: OpenPage { }
+            }
+
+            // Required by Slint's royalty-free licence. It moves to an About
+            // page once there is one.
+            if App.page == Page.connect: HorizontalLayout {
+                alignment: start;
+
+                AboutSlint {
+                    width: 120px;
+                    height: 84px;
+                }
+            }
         }
 
-        AboutSlint { }
+        if root.width >= 1000px: SealedBlocks {
+            open: App.page == Page.open;
+        }
     }
 }

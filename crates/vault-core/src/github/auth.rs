@@ -19,7 +19,7 @@ use crate::{Error, Result};
 /// Renew this long before a token expires.
 const MARGIN: u64 = 5 * 60 * 1000;
 
-/// A GitHub login. Keep it in the system keychain, never in a plain file.
+/// A GitHub login. Never store it unencrypted: see [`crate::login`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Tokens {
     access: String,
@@ -32,6 +32,7 @@ pub struct Tokens {
 /// Keeps the login between runs.
 pub trait TokenStore: Send + Sync {
     fn save(&self, tokens: &Tokens) -> Result<()>;
+    fn forget(&self) -> Result<()>;
 }
 
 /// What to show the user while they approve the login.
@@ -106,6 +107,35 @@ impl Auth {
             });
         }
         reply.body_mut().read_json().map_err(offline)
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// Uses a login that was kept from an earlier run.
+    pub fn resume(&self, tokens: Tokens) {
+        *self.lock() = Some(tokens);
+    }
+
+    /// Hands the current login to the store again, once it is able to keep it.
+    pub fn keep(&self) -> Result<()> {
+        match self.lock().as_ref() {
+            Some(tokens) => self.store.save(tokens),
+            None => Ok(()),
+        }
+    }
+
+    /// Drops the login from memory, but not from the store.
+    pub fn suspend(&self) {
+        *self.lock() = None;
+    }
+
+    /// Forgets the login on this computer. The user can also revoke it in their
+    /// GitHub settings.
+    pub fn sign_out(&self) -> Result<()> {
+        *self.lock() = None;
+        self.store.forget()
     }
 
     /// Starts a login. Show the code, then call [`Auth::finish_login`].

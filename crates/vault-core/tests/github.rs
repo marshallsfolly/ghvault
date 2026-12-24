@@ -16,7 +16,7 @@ use vault_core::{
     index::{Change, Entry, File},
     layout::BLOCK_DATA,
     read,
-    vault::{Progress, Unlock, UploadOptions, UploadResult, Vault},
+    vault::{Known, Progress, Unlock, UploadOptions, UploadResult, Vault},
 };
 
 const MIB: usize = BLOCK_DATA as usize;
@@ -436,6 +436,28 @@ fn the_local_copy_saves_requests_and_detects_old_data() {
     let older = github.state().commits.len() - 2;
     github.state().shown = Some(older);
     assert_eq!(open(&github, &dir).err(), Some(Error::RolledBack));
+}
+
+#[test]
+fn a_passphrase_changed_elsewhere_is_noticed() {
+    let github = GitHub::start();
+    let dir = computer("changed");
+    let vault = Vault::create(github.repo(), &dir, "old").unwrap().0;
+    let mut header = vault.header().clone();
+    header.set_passphrase(vault.master(), "new").unwrap();
+    let json = header.to_json().into_bytes();
+    let mut files = github.state().files().clone();
+    files.insert("vault.json".into(), json);
+    github.state().commits.push(files);
+
+    let try_with = |passphrase: &str| {
+        let unlock = Unlock::Passphrase(passphrase);
+        let known = Known::unlock(&dir, "me/vault", unlock)?;
+        Vault::open_known(github.repo(), &dir, unlock, known).map(drop)
+    };
+    assert_eq!(try_with("old"), Err(Error::PassphraseChanged));
+    assert_eq!(try_with("old"), Err(Error::WrongKey));
+    assert_eq!(try_with("new"), Ok(()));
 }
 
 #[test]

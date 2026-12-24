@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, io::Read};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ureq::http::Method;
 
@@ -22,7 +22,7 @@ pub struct Repo {
 }
 
 /// A repository the user has let the app use.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoInfo {
     pub full_name: String,
     pub private: bool,

@@ -1,0 +1,48 @@
+export enum Page {
+    busy,
+    connect,
+    code,
+    repos,
+    new-passphrase,
+    recovery-key,
+    unlock,
+    open,
+}
+
+export struct Repo {
+    name: string,
+    private: bool,
+}
+
+// Everything exchanged with the Rust side.
+export global App {
+    in property <Page> page: Page.busy;
+    in-out property <string> problem;
+    in property <string> busy: "Starting";
+
+    in property <string> code;
+    in property <string> code-address;
+    in property <string> install-url;
+    in property <[Repo]> repos;
+    in property <string> repo;
+    in property <string> recovery-key;
+    // Where the recovery key was saved, once it has been.
+    in property <string> key-file;
+    in property <string> summary;
+
+    callback connect();
+    callback cancel-connect();
+    callback list-repos();
+    callback choose-repo(name: string);
+    callback create-vault(passphrase: string);
+    callback save-recovery-key(repo: string, key: string);
+    callback recovery-key-saved();
+    callback unlock(passphrase: string);
+    callback unlock-with-recovery-key(key: string);
+    callback lock();
+    callback change-repo();
+    callback sign-out();
+
+    pure callback strength(passphrase: string) -> float;
+    callback suggest() -> string;
+}

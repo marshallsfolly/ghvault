@@ -7,7 +7,7 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
@@ -45,6 +45,9 @@ impl MasterKey {
     }
 }
 
+/// Digits and capitals without I, L, O and U, which are easily confused.
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
 /// Unlocks a vault without the passphrase. Shown to the user once, at setup.
 pub struct RecoveryKey(Key);
 
@@ -59,6 +62,57 @@ impl RecoveryKey {
 
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// The key as text to write down: 14 groups of 4 letters and digits. The
+    /// last 20 bits are a checksum, so that typing mistakes are noticed.
+    pub fn to_text(&self) -> Zeroizing<String> {
+        let mut bits = Zeroizing::new([0u8; 35]);
+        bits[..32].copy_from_slice(self.0.as_slice());
+        bits[32..].copy_from_slice(&Self::checksum(&self.0));
+        // Allocated in full, so that growing leaves no copies in memory.
+        let mut text = Zeroizing::new(String::with_capacity(69));
+        for i in 0..56 {
+            if i > 0 && i % 4 == 0 {
+                text.push('-');
+            }
+            let value = (0..5).fold(0, |v, b| {
+                let bit = i * 5 + b;
+                v << 1 | (bits[bit / 8] >> (7 - bit % 8) & 1)
+            });
+            text.push(char::from(ALPHABET[usize::from(value)]));
+        }
+        text
+    }
+
+    /// Reads a key back, forgiving case, spacing and lookalike letters.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut bits = Zeroizing::new([0u8; 35]);
+        let mut count = 0;
+        for c in text.chars().filter(|c| !c.is_whitespace() && *c != '-') {
+            let c = match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                other => other,
+            };
+            let value = ALPHABET.iter().position(|a| char::from(*a) == c)?;
+            if count == 56 {
+                return None;
+            }
+            for b in 0..5 {
+                let bit = count * 5 + b;
+                bits[bit / 8] |= ((value >> (4 - b) & 1) as u8) << (7 - bit % 8);
+            }
+            count += 1;
+        }
+        let mut key = Key::default();
+        key.copy_from_slice(&bits[..32]);
+        (count == 56 && bits[32..] == Self::checksum(&key)).then_some(Self(key))
+    }
+
+    fn checksum(key: &[u8; 32]) -> [u8; 3] {
+        let hash = Sha256::digest(key);
+        [hash[0], hash[1], hash[2] & 0xf0]
     }
 
     pub(crate) fn wrapping_key(&self) -> Key {

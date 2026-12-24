@@ -37,6 +37,8 @@ attach to.
    normalised to Unicode NFC and encoded as UTF-8.
 3. **Recovery key:** a random 256-bit value shown once. HKDF-SHA256 turns it
    into a second key that also encrypts the master key.
+   It is written as 56 Crockford base32 characters in groups of four: the 256
+   key bits, the first 20 bits of their SHA-256 as a checksum, and 4 zero bits.
 4. `vault.json` holds both encrypted copies, the salt, the Argon2 settings and
    the format version.
 5. Every asset and index segment has its own key:
@@ -157,6 +159,14 @@ main defence.
 
 At 400 an hour, full assets allow roughly 600 GiB an hour after index commits,
 which is far beyond most connections. Many tiny batches are the real risk.
+
+### Local login
+
+The GitHub login is kept on each computer in a file encrypted with
+XChaCha20-Poly1305 under `HKDF-SHA256(master key, info = "ghvault/v1/login")`.
+A local copy of `vault.json` lets the passphrase or recovery key reach it before
+anything is downloaded. No system keychain is involved. Until a vault is open,
+the login is in memory only.
 
 ## Upload order
 

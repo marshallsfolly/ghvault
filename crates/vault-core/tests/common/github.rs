@@ -79,6 +79,8 @@ pub struct State {
     pub access: u32,
     /// Replies to give while the user has not approved the login yet.
     pub pending: Vec<&'static str>,
+    /// What the user lets the app reach.
+    pub repositories: Vec<Value>,
     leaked_login: bool,
     next_id: u64,
 }
@@ -138,6 +140,10 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
+pub fn repository(name: &str, private: bool) -> Value {
+    json!({ "full_name": name, "private": private, "default_branch": "main" })
+}
+
 pub struct GitHub {
     state: Arc<Mutex<State>>,
     pub clock: Arc<FakeClock>,
@@ -163,6 +169,10 @@ impl TokenStore for Keychain {
         *self.0.lock().unwrap() = Some(tokens.clone());
         Ok(())
     }
+    fn forget(&self) -> Result<()> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
 }
 
 impl GitHub {
@@ -171,6 +181,7 @@ impl GitHub {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State {
             access: 1,
+            repositories: vec![repository("me/vault", true)],
             ..State::default()
         }));
         let (shared, link_base) = (state.clone(), base.clone());
@@ -196,13 +207,16 @@ impl GitHub {
     }
 
     pub fn client(&self, keychain: &Keychain) -> Client {
+        let tokens = keychain.0.lock().unwrap().clone();
+        self.client_with(Box::new(keychain.clone()), tokens)
+    }
+
+    pub fn client_with(&self, store: Box<dyn TokenStore>, tokens: Option<Tokens>) -> Client {
         let hosts = Hosts {
             web: self.base.clone(),
             api: self.base.clone(),
             uploads: format!("{}/uploads", self.base),
         };
-        let tokens = keychain.0.lock().unwrap().clone();
-        let store = Box::new(keychain.clone());
         Client::with(hosts, "client", self.clock.clone(), store, tokens)
     }
 
@@ -354,10 +368,11 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
         return reply(401, json!({ "message": "Bad credentials" }));
     }
 
-    let info = json!({ "full_name": "me/vault", "private": true, "default_branch": "main" });
     match path {
         "/user/installations" => return ok(json!({ "installations": [{ "id": 7 }] })),
-        "/user/installations/7/repositories" => return ok(json!({ "repositories": [info] })),
+        "/user/installations/7/repositories" => {
+            return ok(json!({ "repositories": state.repositories }));
+        }
         "/graphql" => return commit(&request.body, state),
         _ => {}
     }

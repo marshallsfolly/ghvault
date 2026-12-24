@@ -57,9 +57,32 @@ Do not edit or delete anything here by hand. Deleting a release destroys files.
 ";
 
 /// What opens a vault.
+#[derive(Clone, Copy)]
 pub enum Unlock<'a> {
     Passphrase(&'a str),
     RecoveryKey(&'a RecoveryKey),
+}
+
+/// What this computer remembers of a vault. It can be unlocked without a
+/// network, which is how the saved login is reached.
+pub struct Known {
+    header: VaultHeader,
+    master: MasterKey,
+}
+
+impl Known {
+    /// Unlocks the local copy, or returns `None` if there is not one.
+    pub fn unlock(cache_dir: &Path, repo: &str, unlock: Unlock<'_>) -> Result<Option<Self>> {
+        let Some(header) = Cache::new(cache_dir, repo).header() else {
+            return Ok(None);
+        };
+        let master = header.open(unlock)?;
+        Ok(Some(Self { header, master }))
+    }
+
+    pub fn master(&self) -> &MasterKey {
+        &self.master
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,6 +155,7 @@ impl Vault {
             unsaved: Vec::new(),
         };
         vault.cache.clear()?;
+        vault.cache.write_header(&vault.header)?;
         // Copies left by an earlier vault, if any, are of no use to this one.
         for (_, asset) in std::mem::take(&mut vault.remote.index_copies) {
             vault.repo.delete_asset(asset.id)?;
@@ -140,16 +164,46 @@ impl Vault {
         Ok((vault, recovery))
     }
 
+    /// Whether a repository already has a vault in it.
+    pub fn exists(repo: &Repo) -> Result<bool> {
+        match repo.head()? {
+            Some(commit) => Ok(repo.files(&commit)?.contains_key(HEADER)),
+            None => Ok(false),
+        }
+    }
+
     pub fn open(repo: Repo, cache_dir: &Path, unlock: Unlock<'_>) -> Result<Self> {
+        Self::open_known(repo, cache_dir, unlock, None)
+    }
+
+    /// Opens a vault, without repeating the slow part if [`Known::unlock`] has
+    /// already done it.
+    pub fn open_known(
+        repo: Repo,
+        cache_dir: &Path,
+        unlock: Unlock<'_>,
+        known: Option<Known>,
+    ) -> Result<Self> {
         let commit = repo.head()?.ok_or(Error::NoVault)?;
         let files = repo.files(&commit)?;
         let header = repo.blob(files.get(HEADER).ok_or(Error::NoVault)?)?;
         let header = VaultHeader::from_json(&header)?;
-        let master = match unlock {
-            Unlock::Passphrase(passphrase) => header.unlock(passphrase)?,
-            Unlock::RecoveryKey(key) => header.unlock_with_recovery_key(key)?,
-        };
         let cache = Cache::new(cache_dir, repo.name());
+        let master = match known {
+            Some(known) if known.header == header => known.master,
+            Some(_) => {
+                let master = header.open(unlock);
+                // The local copy is out of date, which would keep refusing the
+                // new passphrase.
+                cache.write_header(&header)?;
+                master.map_err(|e| match e {
+                    Error::WrongKey => Error::PassphraseChanged,
+                    other => other,
+                })?
+            }
+            None => header.open(unlock)?,
+        };
+        cache.write_header(&header)?;
         let mut vault = Self {
             head: cache.head(),
             remote: Remote::load(&repo)?,
@@ -726,6 +780,14 @@ impl Cache {
 
     fn head(&self) -> Option<Head> {
         serde_json::from_slice(&fs::read(self.0.join("head.json")).ok()?).ok()
+    }
+
+    fn header(&self) -> Option<VaultHeader> {
+        VaultHeader::from_json(&fs::read(self.0.join(HEADER)).ok()?).ok()
+    }
+
+    fn write_header(&self, header: &VaultHeader) -> Result<()> {
+        self.write(HEADER, header.to_json().as_bytes())
     }
 
     fn read(&self, id: ObjectId) -> Option<Vec<u8>> {

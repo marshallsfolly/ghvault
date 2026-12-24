@@ -37,6 +37,8 @@ pub enum Error {
     NoVault,
     /// The repository already has a vault in it.
     VaultExists,
+    /// The passphrase was changed on another computer, and this is the old one.
+    PassphraseChanged,
     /// The operating system could not supply random bytes.
     Random,
 }
@@ -60,6 +62,9 @@ impl fmt::Display for Error {
             Self::Cancelled => f.write_str("cancelled"),
             Self::NoVault => f.write_str("this repository has no vault"),
             Self::VaultExists => f.write_str("this repository already has a vault"),
+            Self::PassphraseChanged => {
+                f.write_str("the passphrase was changed on another computer")
+            }
             Self::Random => f.write_str("no secure random numbers available"),
         }
     }

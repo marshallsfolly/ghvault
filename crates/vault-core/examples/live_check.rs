@@ -26,6 +26,9 @@ impl TokenStore for Forget {
     fn save(&self, _: &Tokens) -> Result<()> {
         Ok(())
     }
+    fn forget(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct Memory(Arc<Vec<u8>>);

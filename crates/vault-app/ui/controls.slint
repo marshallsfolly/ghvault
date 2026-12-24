@@ -1,0 +1,206 @@
+import { Theme } from "theme.slint";
+
+export enum ButtonKind { primary, outline, quiet }
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <ButtonKind> kind: ButtonKind.primary;
+    in property <bool> enabled: true;
+    in property <TextHorizontalAlignment> align: TextHorizontalAlignment.center;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+    forward-focus: focus;
+
+    height: 48px;
+    min-width: label.preferred-width + (root.kind == ButtonKind.quiet ? 0px : 40px);
+    border-radius: Theme.radius;
+    border-width: root.kind == ButtonKind.outline ? 1px : 0px;
+    border-color: Theme.muted;
+    background: !root.enabled ? (root.kind == ButtonKind.primary ? Theme.selected : transparent)
+        : root.kind == ButtonKind.primary
+        ? (touch.has-hover ? Theme.accent.mix(Theme.ink, 85%) : Theme.accent)
+        : (root.kind == ButtonKind.outline && touch.has-hover ? Theme.selected : transparent);
+    animate background { duration: Theme.quick; }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        x: root.align == TextHorizontalAlignment.left ? 0px : (parent.width - self.width) / 2;
+        text: root.text;
+        color: !root.enabled ? Theme.muted
+            : root.kind == ButtonKind.primary ? Theme.on-accent
+            : root.kind == ButtonKind.outline ? Theme.ink
+            : touch.has-hover ? Theme.ink : Theme.muted;
+        font-size: root.kind == ButtonKind.quiet ? 14px : 16px;
+        font-weight: root.kind == ButtonKind.primary ? 600 : 500;
+        vertical-alignment: center;
+    }
+
+    if focus.has-focus: Rectangle {
+        x: -4px;
+        y: -4px;
+        width: parent.width + 8px;
+        height: parent.height + 8px;
+        border-radius: Theme.radius + 4px;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <bool> hidden: true;
+    in-out property <string> text <=> input.text;
+    callback accepted();
+    callback edited();
+
+    spacing: 8px;
+    forward-focus: input;
+
+    Text {
+        text: root.label;
+        color: Theme.ink;
+        font-size: 14px;
+        font-weight: 500;
+    }
+
+    Rectangle {
+        height: 48px;
+        border-radius: Theme.radius;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Theme.accent : Theme.muted;
+        background: Theme.side;
+
+        input := TextInput {
+            x: 14px;
+            width: parent.width - 28px;
+            height: parent.height;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            input-type: root.hidden ? InputType.password : InputType.text;
+            color: Theme.ink;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            font-size: 16px;
+            vertical-alignment: center;
+            single-line: true;
+            accepted => {
+                root.accepted();
+            }
+            edited => {
+                root.edited();
+            }
+        }
+    }
+}
+
+export component Title inherits Text {
+    color: Theme.ink;
+    font-size: 44px;
+    font-weight: 600;
+    letter-spacing: -1.3px;
+    wrap: word-wrap;
+}
+
+export component Body inherits Text {
+    color: Theme.muted;
+    font-size: 16px;
+    wrap: word-wrap;
+}
+
+export component Note inherits Text {
+    color: Theme.muted;
+    font-size: 14px;
+    wrap: word-wrap;
+}
+
+export component CheckRow inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.checked = !root.checked;
+    }
+    forward-focus: focus;
+    height: 44px;
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.checked = !root.checked;
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                border-width: focus.has-focus ? 2px : 1px;
+                border-color: focus.has-focus || root.checked ? Theme.accent : Theme.muted;
+                background: root.checked ? Theme.accent : transparent;
+
+                if root.checked: Path {
+                    width: 12px;
+                    height: 10px;
+                    viewbox-width: 12;
+                    viewbox-height: 10;
+                    stroke: Theme.on-accent;
+                    stroke-width: 2px;
+                    commands: "M 1 5 L 4.5 8.5 L 11 1";
+                }
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 15px;
+            vertical-alignment: center;
+        }
+    }
+}

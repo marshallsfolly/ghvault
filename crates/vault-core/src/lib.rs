@@ -10,6 +10,7 @@ mod hex;
 pub mod index;
 pub mod keys;
 pub mod layout;
+pub mod login;
 pub mod object;
 pub mod read;
 pub mod segment;

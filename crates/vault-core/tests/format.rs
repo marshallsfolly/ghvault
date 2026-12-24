@@ -189,6 +189,30 @@ fn both_keys_unlock_and_wrong_ones_fail() {
 }
 
 #[test]
+fn recovery_keys_can_be_written_down_and_typed_back() {
+    let text = VAULT.2.to_text();
+    assert_eq!(text.len(), 69);
+    let sloppy = text
+        .to_lowercase()
+        .replace('-', " ")
+        .replace('0', "o")
+        .replace('1', "l");
+    for typed in [text.as_str(), &sloppy] {
+        let key = RecoveryKey::from_text(typed).unwrap();
+        assert_eq!(key.as_bytes(), VAULT.2.as_bytes());
+    }
+    // Any one wrong character is noticed, as is one missing or added.
+    for (i, c) in text.char_indices().filter(|(_, c)| *c != '-') {
+        let mut wrong = text.to_string();
+        wrong.replace_range(i..=i, if c == 'Z' { "Y" } else { "Z" });
+        assert!(RecoveryKey::from_text(&wrong).is_none(), "{i}");
+    }
+    assert!(RecoveryKey::from_text(&text[1..]).is_none());
+    assert!(RecoveryKey::from_text(&format!("{}0", *text)).is_none());
+    assert!(RecoveryKey::from_text("").is_none());
+}
+
+#[test]
 fn changing_the_passphrase_keeps_data_readable() {
     let (header, master, recovery) = &*VAULT;
     let (id, stored) = seal(b"still here");
