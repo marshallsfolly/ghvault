@@ -3,6 +3,7 @@
 use std::fmt;
 
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::AeadInOut};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result, hex,
@@ -26,7 +27,7 @@ pub enum Kind {
 }
 
 /// Random name of an object, which also selects its encryption key.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObjectId([u8; 16]);
 
 impl ObjectId {
@@ -198,4 +199,37 @@ impl Opener {
             )
             .map_err(|_| Error::Corrupt)
     }
+}
+
+/// Seals a small object held in memory.
+pub fn seal(master: &MasterKey, kind: Kind, data: &[u8]) -> Result<(ObjectId, Vec<u8>)> {
+    let mut sealer = Sealer::new(master, kind, data.len() as u64)?;
+    let mut out = sealer.header().to_vec();
+    let mut rest = data;
+    let mut block = Vec::new();
+    while let Some(len) = sealer.next_len() {
+        let (now, later) = rest.split_at(len);
+        rest = later;
+        block.clear();
+        block.extend_from_slice(now);
+        sealer.seal_next(&mut block)?;
+        out.extend_from_slice(&block);
+    }
+    Ok((sealer.id(), out))
+}
+
+/// Opens a small object held in memory.
+pub fn open(master: &MasterKey, kind: Kind, id: ObjectId, stored: &[u8]) -> Result<Vec<u8>> {
+    let opener = Opener::new(master, kind, id, stored.len() as u64)?;
+    let (header, body) = stored.split_at(HEADER_LEN);
+    opener.check_header(header)?;
+    let mut out = Vec::with_capacity(opener.data_len() as usize);
+    let mut block = Vec::new();
+    for (index, chunk) in (0..).zip(body.chunks(BLOCK_CAPACITY)) {
+        block.clear();
+        block.extend_from_slice(chunk);
+        opener.open(index, &mut block)?;
+        out.extend_from_slice(&block);
+    }
+    Ok(out)
 }

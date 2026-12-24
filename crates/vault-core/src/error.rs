@@ -14,6 +14,15 @@ pub enum Error {
     UnsupportedVersion(u32),
     /// A block or object has a length the format does not allow.
     BadLength,
+    /// A path is empty, absolute, or has empty, `.` or `..` parts.
+    BadPath,
+    /// A change does not fit the current index, for example because the file
+    /// it refers to is gone.
+    Conflict,
+    /// The index is older than one this computer has already seen.
+    RolledBack,
+    /// Reading or writing failed.
+    Io(String),
     /// The operating system could not supply random bytes.
     Random,
 }
@@ -26,9 +35,19 @@ impl fmt::Display for Error {
             Self::BadHeader(what) => write!(f, "invalid header: {what}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported format version {v}"),
             Self::BadLength => f.write_str("invalid data length"),
+            Self::BadPath => f.write_str("invalid file path"),
+            Self::Conflict => f.write_str("the change does not fit the current vault"),
+            Self::RolledBack => f.write_str("the vault index is older than expected"),
+            Self::Io(why) => f.write_str(why),
             Self::Random => f.write_str("no secure random numbers available"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}

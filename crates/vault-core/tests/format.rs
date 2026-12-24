@@ -1,7 +1,10 @@
 //! Tests of the vault format through the public API.
 
+mod common;
+
 use std::sync::LazyLock;
 
+use common::Rng;
 use vault_core::{
     Error,
     header::VaultHeader,
@@ -20,27 +23,6 @@ static VAULT: LazyLock<(VaultHeader, MasterKey, RecoveryKey)> =
 
 fn master() -> &'static MasterKey {
     &VAULT.1
-}
-
-/// Repeatable pseudo-random numbers (xorshift64).
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len + 8);
-        while out.len() < len {
-            out.extend(self.next().to_le_bytes());
-        }
-        out.truncate(len);
-        out
-    }
 }
 
 fn seal(data: &[u8]) -> (ObjectId, Vec<u8>) {

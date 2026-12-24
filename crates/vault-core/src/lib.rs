@@ -2,11 +2,15 @@
 //!
 //! The format is specified in `docs/vault-format.md`.
 
+pub mod batch;
 mod error;
 pub mod header;
 mod hex;
+pub mod index;
 pub mod keys;
 pub mod layout;
 pub mod object;
+pub mod read;
+pub mod segment;
 
 pub use error::{Error, Result};

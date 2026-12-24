@@ -1,19 +1,20 @@
 # GHVault format, version 1
 
-Status: **draft**. `vault-core` implements the keys, `vault.json` and encrypted
-objects. Packing, the index and GitHub access are not written yet.
+Status: **draft**. `vault-core` implements everything here except thumbnails,
+compaction and GitHub access.
 
 ## Goals
 
-- Someone holding the whole repository learns no file names, contents or exact
-  file sizes, and cannot alter anything unnoticed.
+- Someone holding the whole repository learns no file names or contents, and
+  cannot alter anything unnoticed.
 - Uploads and downloads stream in fixed memory.
 - Any byte range can be read without downloading the asset around it.
 - The repository plus the passphrase (or recovery key) is enough to restore
   everything on a new computer.
 
 GitHub can still see the number and size of assets, when they were uploaded,
-and which byte ranges are downloaded.
+and which byte ranges are downloaded. Asset sizes are exact, so a batch holding
+a single file reveals that file's size.
 
 ## Where things live
 
@@ -89,6 +90,30 @@ the block range, and send one HTTP range request for those blocks.
 - The app remembers the last commit it saw and refuses an index that does not
   descend from it, which detects an old index being served.
 
+### Segment contents
+
+A segment is a zstd-compressed run of postcard-encoded values: a prefix, then
+changes until the end.
+
+- **Prefix:** sequence number, id of the previous segment, whether this starts a
+  snapshot, and whether the next segment belongs to the same save.
+- **Changes:** add asset, drop asset, put entry, remove entry, and move a file or
+  folder. Paths are UTF-8 with `/` between parts; empty, `.` and `..` parts are
+  refused, so a restore cannot write outside its folder.
+
+Loading starts at the newest snapshot and requires an unbroken chain that
+includes the newest segment this computer has seen. These checks rely only on
+encrypted data, so they hold even if the git history is rewritten.
+
+### Merging
+
+When another computer saved first, our changes are adapted to its index:
+
+- If both used the same path for different files, ours becomes `name (2).ext`.
+- A file they changed is not removed by us.
+- Files they added to a folder we renamed move with it.
+- If both renamed the same thing, theirs stands.
+
 ### Local copy
 
 Each computer keeps the same encrypted segments on disk, byte for byte as in
@@ -136,8 +161,10 @@ which is far beyond most connections. Many tiny batches are the real risk.
 A failure before step 3 leaves unreferenced assets but never a broken file.
 Unreferenced assets older than 7 days are offered for clean-up.
 
-If a source file changes while it is being read, that file is marked failed and
-must be added again.
+A file's size and modification time are noted when the batch is planned and
+checked again after each part is read. If they differ, or the file cannot be
+read, its bytes in that asset become zeros, it is left out of the index and
+reported as failed. Other files in the asset are unaffected.
 
 ## Deleting and compacting
 
