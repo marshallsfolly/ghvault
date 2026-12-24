@@ -1,0 +1,1018 @@
+import { AboutSlint, ListView, ScrollView } from "std-widgets.slint";
+import { App, Cell, Confirm, Files, Local, Place, Row, Stage, Transfer } from "app.slint";
+import { Theme } from "theme.slint";
+import { Body, Button, ButtonKind, Note, Title } from "controls.slint";
+
+component Icon inherits Rectangle {
+    in property <bool> folder;
+    in property <color> tint: Theme.muted;
+
+    width: 22px;
+    height: 22px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        commands: root.folder
+            ? "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"
+            : "M6 3h8l4 4v14H6zM14 3v4h4";
+    }
+}
+
+component BackButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    width: 44px;
+    height: 44px;
+    border-radius: Theme.radius;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    background: touch.has-hover ? Theme.selected : Theme.side;
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Path {
+        width: 9px;
+        height: 16px;
+        viewbox-width: 9;
+        viewbox-height: 16;
+        stroke: Theme.ink;
+        stroke-width: 2px;
+        commands: "M 8 1 L 1 8 L 8 15";
+    }
+}
+
+component Heading inherits Text {
+    color: Theme.ink;
+    font-size: 26px;
+    font-weight: 600;
+    letter-spacing: -0.6px;
+    overflow: elide;
+    vertical-alignment: center;
+    horizontal-stretch: 1;
+    min-width: 80px;
+}
+
+component SearchBox inherits Rectangle {
+    height: 44px;
+    border-radius: Theme.radius;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+
+    if Files.query == "": Text {
+        x: 14px;
+        text: "Search files";
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+
+    input := TextInput {
+        x: 14px;
+        width: parent.width - 28px;
+        height: parent.height;
+        accessible-role: text-input;
+        accessible-label: "Search files";
+        text <=> Files.query;
+        color: Theme.ink;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.on-accent;
+        vertical-alignment: center;
+        single-line: true;
+        edited => {
+            Files.search(self.text);
+        }
+    }
+}
+
+component ColumnName inherits Text {
+    color: Theme.muted;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+component FileRow inherits Rectangle {
+    in property <Row> entry;
+    in property <bool> selected;
+    in property <bool> with-date: true;
+    in property <bool> can-check;
+    callback clicked();
+    callback double-clicked();
+    callback toggled();
+
+    height: 48px;
+    border-radius: Theme.radius;
+    background: root.selected || entry.checked ? Theme.selected
+        : touch.has-hover ? Theme.side : transparent;
+    accessible-role: list-item;
+    accessible-label: entry.name + (entry.folder ? ", folder" : "") + ", " + entry.size;
+    accessible-item-selected: root.selected || entry.checked;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+        double-clicked => {
+            root.double-clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 18px;
+        spacing: 12px;
+
+        if root.can-check: VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 32px;
+                height: 40px;
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.toggled();
+                    }
+                }
+
+                Rectangle {
+                    x: 0px;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: entry.checked ? Theme.accent : Theme.muted;
+                    background: entry.checked ? Theme.accent : transparent;
+
+                    if entry.checked: Path {
+                        width: 12px;
+                        height: 10px;
+                        viewbox-width: 12;
+                        viewbox-height: 10;
+                        stroke: Theme.on-accent;
+                        stroke-width: 2px;
+                        commands: "M 1 5 L 4.5 8.5 L 11 1";
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Icon {
+                folder: entry.folder;
+                tint: root.selected ? Theme.accent : Theme.muted;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+
+            Text {
+                text: entry.name;
+                color: Theme.ink;
+                font-weight: 500;
+                overflow: elide;
+            }
+
+            if entry.place != "": Text {
+                text: entry.place;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            width: 90px;
+            text: entry.size;
+            color: Theme.ink;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        if root.with-date: Text {
+            width: 120px;
+            text: entry.date;
+            color: Theme.muted;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ColumnNames inherits VerticalLayout {
+    in property <bool> with-date: true;
+    in property <string> date-name;
+
+    height: 26px;
+    spacing: 8px;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 18px;
+        spacing: 12px;
+
+        ColumnName {
+            text: "Name";
+            horizontal-stretch: 1;
+        }
+
+        ColumnName {
+            width: 90px;
+            text: "Size";
+            horizontal-alignment: right;
+        }
+
+        if root.with-date: ColumnName {
+            width: 120px;
+            text: root.date-name;
+            horizontal-alignment: right;
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.line;
+    }
+}
+
+component FileList inherits FocusScope {
+    in property <bool> with-date: true;
+
+    function reveal(row: int) {
+        if (row >= 0 && list.visible-height > 0px) {
+            if (row * 48px < -list.content-y) {
+                list.content-y = -row * 48px;
+            } else if ((row + 1) * 48px > list.visible-height - list.content-y) {
+                list.content-y = list.visible-height - (row + 1) * 48px;
+            }
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.DownArrow) {
+            Files.select(min(Files.selected + 1, Files.rows.length - 1));
+            return accept;
+        }
+        if (event.text == Key.UpArrow) {
+            Files.select(max(Files.selected - 1, 0));
+            return accept;
+        }
+        if (event.text == Key.Return && Files.selected >= 0) {
+            Files.open(Files.selected);
+            return accept;
+        }
+        if (event.text == Key.Backspace) {
+            Files.up();
+            return accept;
+        }
+        return reject;
+    }
+
+    list := ListView {
+        property <int> selected: Files.selected;
+        property <length> shown: self.visible-height;
+        changed selected => {
+            root.reveal(self.selected);
+        }
+        changed shown => {
+            root.reveal(self.selected);
+        }
+
+        for row[i] in Files.rows: FileRow {
+            entry: row;
+            selected: Files.selected == i;
+            with-date: root.with-date;
+            clicked => {
+                Files.select(i);
+                root.focus();
+            }
+            double-clicked => {
+                Files.open(i);
+            }
+        }
+    }
+}
+
+component VaultMap inherits VerticalLayout {
+    property <length> pitch: (root.width + 4px) / 12;
+
+    spacing: 16px;
+
+    HorizontalLayout {
+        height: 44px;
+
+        Text {
+            text: "Vault map";
+            color: Theme.ink;
+            font-size: 16px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: Files.map-scale;
+            color: Theme.muted;
+            font-size: 13px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        height: ceil(Files.cells.length / 12) * root.pitch - 4px;
+        accessible-role: image;
+        accessible-label: Files.map-label;
+
+        for cell[i] in Files.cells: Rectangle {
+            property <color> tone: cell.lit ? Theme.accent : Theme.cell;
+
+            x: Math.mod(i, 12) * root.pitch;
+            y: floor(i / 12) * root.pitch;
+            width: root.pitch - 4px;
+            height: root.pitch - 4px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: cell.used ? self.tone : Theme.line;
+            background: cell.fill > 0.97 ? self.tone : transparent;
+
+            if cell.used && cell.fill <= 0.97: Rectangle {
+                y: parent.height - self.height - 2px;
+                width: parent.width - 4px;
+                // Even the smallest file is something.
+                height: max(2px, (parent.height - 4px) * cell.fill);
+                border-radius: 2px;
+                background: parent.tone;
+            }
+        }
+    }
+}
+
+component TransferPanel inherits VerticalLayout {
+    in property <bool> compact;
+
+    vertical-stretch: 0;
+    alignment: start;
+    spacing: 6px;
+
+    Text {
+        text: Transfer.title;
+        color: Transfer.stage == Stage.finished ? Theme.ink : Theme.muted;
+        font-size: Transfer.stage == Stage.finished ? 20px : 14px;
+        font-weight: Transfer.stage == Stage.finished ? 600 : 500;
+        wrap: word-wrap;
+    }
+
+    if Transfer.stage == Stage.running: Text {
+        text: Transfer.percent;
+        color: Theme.ink;
+        font-size: root.compact ? 32px : 52px;
+        font-weight: 600;
+        letter-spacing: -1.5px;
+    }
+
+    if Transfer.stage == Stage.running: Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line;
+        accessible-role: progress-indicator;
+        accessible-label: Transfer.title;
+        accessible-value: Transfer.percent;
+
+        Rectangle {
+            x: 0px;
+            width: parent.width * Transfer.done;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+
+    Text {
+        text: Transfer.info;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+
+    if Transfer.note != "": Note {
+        text: Transfer.note;
+    }
+
+    Rectangle {
+        height: 6px;
+    }
+
+    Button {
+        height: 44px;
+        text: Transfer.stage == Stage.finished ? "Done" : Transfer.stopping ? "Finishing up" : "Cancel";
+        kind: ButtonKind.outline;
+        enabled: !Transfer.stopping;
+        clicked => {
+            if (Transfer.stage == Stage.finished) {
+                Transfer.dismiss();
+            } else {
+                Transfer.cancel();
+            }
+        }
+    }
+}
+
+component SelectionPanel inherits VerticalLayout {
+    vertical-stretch: 0;
+    alignment: start;
+    spacing: 6px;
+
+    if Files.selected < 0 && !Files.empty: Note {
+        text: "Select a file or folder to see where it is stored.";
+    }
+
+    if Files.selected >= 0: Text {
+        text: Files.chosen-name;
+        color: Theme.ink;
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.4px;
+        wrap: char-wrap;
+        max-height: 78px;
+        overflow: elide;
+    }
+
+    if Files.selected >= 0: Text {
+        text: Files.chosen-info;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+
+    if Files.selected >= 0: HorizontalLayout {
+        padding-top: 10px;
+        spacing: 8px;
+
+        Button {
+            height: 44px;
+            horizontal-stretch: 1;
+            text: "Download";
+            clicked => {
+                Files.download();
+            }
+        }
+
+        if Files.chosen-folder: Button {
+            height: 44px;
+            horizontal-stretch: 1;
+            text: "Open";
+            kind: ButtonKind.outline;
+            clicked => {
+                Files.open(Files.selected);
+            }
+        }
+    }
+}
+
+component Sidebar inherits Rectangle {
+    callback about();
+
+    width: 212px;
+    background: Theme.side;
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 8px;
+
+        Text {
+            text: "GHVault";
+            color: Theme.ink;
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        Rectangle {
+            height: 10px;
+        }
+
+        Text {
+            text: Files.vault;
+            color: Theme.ink;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Note {
+            text: App.repo;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+        }
+
+        Text {
+            text: Files.usage;
+            color: Theme.ink;
+            font-size: 13px;
+        }
+
+        Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.line;
+
+            Rectangle {
+                x: 0px;
+                width: parent.width * min(1, Files.used);
+                border-radius: 2px;
+                background: Theme.accent;
+            }
+        }
+
+        Button {
+            height: 40px;
+            text: "Lock vault";
+            kind: ButtonKind.quiet;
+            align: left;
+            clicked => {
+                Files.lock();
+            }
+        }
+
+        Button {
+            height: 40px;
+            text: "About";
+            kind: ButtonKind.quiet;
+            align: left;
+            clicked => {
+                root.about();
+            }
+        }
+    }
+}
+
+component AboutPage inherits VerticalLayout {
+    callback closed();
+
+    alignment: center;
+    spacing: 20px;
+
+    Title {
+        text: "GHVault";
+        horizontal-alignment: center;
+    }
+
+    Body {
+        text: "Your files are encrypted on this computer before they are stored in your GitHub repository.\nThe Inter typeface is used under the SIL Open Font License.";
+        horizontal-alignment: center;
+    }
+
+    HorizontalLayout {
+        alignment: center;
+
+        // Required by Slint's royalty-free licence.
+        AboutSlint {
+            width: 140px;
+            height: 96px;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+
+        Button {
+            text: "Back";
+            kind: ButtonKind.outline;
+            clicked => {
+                root.closed();
+            }
+        }
+    }
+}
+
+export component BrowsePage inherits Rectangle {
+    property <bool> compact: self.width < 1000px;
+    property <bool> about;
+
+    if root.about: AboutPage {
+        width: 100%;
+        height: 100%;
+        closed => {
+            root.about = false;
+        }
+    }
+
+    if !root.about: HorizontalLayout {
+        if !root.compact: Sidebar {
+            about => {
+                root.about = true;
+            }
+        }
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 18px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                height: 44px;
+                spacing: 12px;
+
+                if Files.can-go-up: BackButton {
+                    label: "Back to the folder above";
+                    clicked => {
+                        Files.up();
+                    }
+                }
+
+                Heading {
+                    text: Files.title;
+                }
+
+                SearchBox {
+                    width: root.compact ? 130px : 200px;
+                }
+
+                Button {
+                    height: 44px;
+                    text: "Add files";
+                    horizontal-stretch: 0;
+                    enabled: Transfer.stage != Stage.running;
+                    clicked => {
+                        Files.add();
+                    }
+                }
+
+                if root.compact: Button {
+                    height: 44px;
+                    text: "Lock";
+                    kind: ButtonKind.quiet;
+                    clicked => {
+                        Files.lock();
+                    }
+                }
+            }
+
+            if App.problem != "": Note {
+                text: App.problem;
+                color: Theme.warning;
+                font-weight: 500;
+            }
+
+            if Files.rows.length > 0: ColumnNames {
+                with-date: !root.compact;
+                date-name: "Added";
+            }
+
+            if Files.rows.length > 0: list := FileList {
+                vertical-stretch: 1;
+                with-date: !root.compact;
+                init => {
+                    self.focus();
+                }
+            }
+
+            if Files.rows.length == 0: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 12px;
+
+                Text {
+                    text: Files.query != "" ? "No files match that search"
+                        : Files.empty ? "Your vault is ready" : "This folder is empty";
+                    color: Theme.ink;
+                    font-size: 26px;
+                    font-weight: 600;
+                    letter-spacing: -0.6px;
+                    horizontal-alignment: center;
+                }
+
+                if Files.query == "": Body {
+                    text: "Add files or whole folders. They are encrypted on this computer first.";
+                    horizontal-alignment: center;
+                }
+            }
+
+            if root.compact: Rectangle {
+                height: 1px;
+                background: Theme.line;
+            }
+
+            if root.compact && Transfer.stage != Stage.none: TransferPanel {
+                compact: true;
+            }
+
+            if root.compact && Transfer.stage == Stage.none: SelectionPanel { }
+        }
+
+        if !root.compact: VerticalLayout {
+            width: 332px;
+            padding: 24px;
+            padding-left: 4px;
+            spacing: 24px;
+            alignment: start;
+
+            VaultMap {
+                width: 304px;
+            }
+
+            if Transfer.stage != Stage.none: TransferPanel { }
+            if Transfer.stage == Stage.none: SelectionPanel { }
+        }
+    }
+}
+
+export component LocalPage inherits Rectangle {
+    property <bool> compact: self.width < 800px;
+
+    HorizontalLayout {
+        Rectangle {
+            width: root.compact ? 160px : 212px;
+            background: Theme.side;
+
+            VerticalLayout {
+                padding: 24px;
+
+                Text {
+                    height: 40px;
+                    text: "This computer";
+                    color: Theme.ink;
+                    font-size: 16px;
+                    font-weight: 600;
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 2px;
+
+                        for place[i] in Local.places: Rectangle {
+                            height: 40px;
+                            border-radius: Theme.radius;
+                            border-width: place-focus.has-focus ? 2px : 0px;
+                            border-color: Theme.accent;
+                            background: place.current ? Theme.selected
+                                : place-touch.has-hover ? Theme.background : transparent;
+                            accessible-role: button;
+                            accessible-label: place.name;
+                            accessible-action-default => {
+                                Local.go(i);
+                            }
+
+                            place-focus := FocusScope {
+                                key-pressed(event) => {
+                                    if (event.text == " " || event.text == Key.Return) {
+                                        Local.go(i);
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+
+                            place-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    Local.go(i);
+                                }
+                            }
+
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text: place.name;
+                                color: place.current ? Theme.ink : Theme.muted;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 18px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                height: 44px;
+                spacing: 12px;
+
+                if Local.can-go-up: BackButton {
+                    label: "Back to the folder above";
+                    clicked => {
+                        Local.up();
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+
+                    Heading {
+                        text: Local.title;
+                        font-size: 22px;
+                    }
+
+                    Text {
+                        text: Local.path;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            ColumnNames {
+                with-date: !root.compact;
+                date-name: "Changed";
+            }
+
+            if Local.message != "": VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+
+                Body {
+                    text: Local.message;
+                    horizontal-alignment: center;
+                }
+            }
+
+            if Local.message == "": ListView {
+                vertical-stretch: 1;
+
+                for row[i] in Local.rows: FileRow {
+                    entry: row;
+                    can-check: !Local.saving;
+                    with-date: !root.compact;
+                    clicked => {
+                        if (row.folder) {
+                            Local.open(i);
+                        } else {
+                            Local.toggle(i);
+                        }
+                    }
+                    toggled => {
+                        Local.toggle(i);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                Note {
+                    text: Local.hint;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                Button {
+                    text: "Cancel";
+                    horizontal-stretch: 0;
+                    kind: ButtonKind.outline;
+                    clicked => {
+                        Local.cancel();
+                    }
+                }
+
+                Button {
+                    text: Local.action;
+                    horizontal-stretch: 0;
+                    enabled: Local.can-confirm;
+                    clicked => {
+                        Local.confirm();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ConfirmPage inherits Rectangle {
+    Rectangle {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: parent.height - 32px;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
+
+    VerticalLayout {
+        alignment: center;
+        padding: 48px;
+        spacing: 18px;
+
+        // One square for each new asset, filled as far as it will be.
+        if Confirm.packs.length > 0: HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+            height: 78px;
+            padding-bottom: 14px;
+
+            for fill in Confirm.packs: Rectangle {
+                width: 64px;
+                height: 64px;
+                border-radius: 10px;
+                border-width: 2px;
+                border-color: Theme.accent;
+                background: fill > 0.97 ? Theme.accent : transparent;
+
+                if fill <= 0.97: Rectangle {
+                    y: parent.height - self.height - 5px;
+                    width: parent.width - 10px;
+                    height: max(3px, (parent.height - 10px) * fill);
+                    border-radius: 5px;
+                    background: Theme.accent;
+                }
+            }
+        }
+
+        Title {
+            text: Confirm.title;
+            horizontal-alignment: center;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+
+            VerticalLayout {
+                width: min(root.width - 96px, 520px);
+                spacing: 12px;
+
+                Body {
+                    text: Confirm.info;
+                    color: Theme.ink;
+                    horizontal-alignment: center;
+                }
+
+                if Confirm.note != "": Note {
+                    text: Confirm.note;
+                    horizontal-alignment: center;
+                }
+
+                if Confirm.warning != "": Note {
+                    text: Confirm.warning;
+                    color: Theme.warning;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+
+            if Confirm.action != "": start := Button {
+                text: Confirm.action;
+                clicked => {
+                    Confirm.start();
+                }
+                init => {
+                    self.focus();
+                }
+            }
+
+            Button {
+                text: Confirm.action == "" && !Confirm.scanning ? "Close" : "Cancel";
+                kind: ButtonKind.outline;
+                clicked => {
+                    Confirm.cancel();
+                }
+            }
+        }
+    }
+}

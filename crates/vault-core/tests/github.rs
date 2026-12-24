@@ -12,11 +12,12 @@ use github::{Asset, Fault, GitHub, Keychain, Release};
 use vault_core::{
     Error,
     batch::{Batch, ReadSeek, Source, Stamp},
+    download::Wanted,
     github::pace::{Cancel, Clock},
     index::{Change, Entry, File},
     layout::BLOCK_DATA,
     read,
-    vault::{Known, Progress, Unlock, UploadOptions, UploadResult, Vault},
+    vault::{Known, Progress, TransferResult, Unlock, UploadOptions, Vault},
 };
 
 const MIB: usize = BLOCK_DATA as usize;
@@ -44,7 +45,7 @@ fn batch(files: &[(&str, &[u8])]) -> Batch {
     Batch::new(files.collect(), 1)
 }
 
-fn upload_with(vault: &mut Vault, files: &[(&str, &[u8])], at_once: usize) -> UploadResult {
+fn upload_with(vault: &mut Vault, files: &[(&str, &[u8])], at_once: usize) -> TransferResult {
     let options = UploadOptions {
         at_once,
         now: 5,
@@ -458,6 +459,61 @@ fn a_passphrase_changed_elsewhere_is_noticed() {
     assert_eq!(try_with("old"), Err(Error::PassphraseChanged));
     assert_eq!(try_with("old"), Err(Error::WrongKey));
     assert_eq!(try_with("new"), Ok(()));
+}
+
+#[test]
+fn downloads_carry_on_after_a_lost_connection() {
+    let github = GitHub::start();
+    let mut vault = create(&github, "download");
+    let mut rng = Rng(9);
+    let big: Vec<u8> = (0..3 * MIB + 77).map(|_| rng.next() as u8).collect();
+    upload(
+        &mut vault,
+        &[("big", &big), ("small", b"hello"), ("empty", b"")],
+    );
+
+    let to = computer("download-to");
+    let wanted = |names: &[&str]| -> Vec<Wanted> {
+        let wanted = names.iter().map(|name| Wanted {
+            file: file(&vault, name),
+            to: to.join(name),
+        });
+        wanted.collect()
+    };
+    let get = |names: &[&str], cancel: &Cancel| {
+        let progress = Progress::default();
+        let result = vault.download(&wanted(names), 2, cancel, &progress);
+        (result, progress.sent())
+    };
+    github.fail("/cdn/", Fault::Cut);
+    github.fail("/cdn/", Fault::Drop);
+    let (result, sent) = get(&["big", "small", "empty"], &Cancel::default());
+    assert_eq!(result.stopped, None);
+    assert!(result.failures.is_empty());
+    assert_eq!(sent, big.len() as u64 + 5);
+    assert_eq!(std::fs::read(to.join("big")).unwrap(), big);
+    assert_eq!(std::fs::read(to.join("small")).unwrap(), b"hello");
+    assert_eq!(std::fs::read(to.join("empty")).unwrap(), b"");
+
+    // Nothing is replaced, and a damaged file does not stop the others.
+    std::fs::write(to.join("small"), "mine").unwrap();
+    let damaged = file(&vault, "big").extents[1].asset.to_string();
+    for release in &mut github.state().releases {
+        for asset in release.assets.iter_mut().filter(|a| a.name == damaged) {
+            asset.bytes[100] ^= 1;
+        }
+    }
+    let (result, _) = get(&["big", "small"], &Cancel::default());
+    assert_eq!(result.stopped, None);
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(std::fs::read(to.join("small")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(to.join("small (2)")).unwrap(), b"hello");
+
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert_eq!(get(&["small"], &cancel).0.stopped, Some(Error::Cancelled));
+    let left = std::fs::read_dir(&to).unwrap().count();
+    assert_eq!(left, 4, "an unfinished file was left behind");
 }
 
 #[test]

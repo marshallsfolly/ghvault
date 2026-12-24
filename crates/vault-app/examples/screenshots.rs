@@ -2,7 +2,11 @@
 //!
 //! `cargo run -p vault-app --example screenshots -- some/folder`
 
-use std::{path::Path, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use slint::{
     ComponentHandle, PhysicalSize,
@@ -14,8 +18,16 @@ use slint::{
 };
 use vault_app::{
     flow::{RepoChoice, Screen, View},
-    passphrase,
-    ui::{App, MainWindow},
+    local::{Item, plan},
+    transfer::{Job, Report},
+    ui::{Files, MainWindow},
+    window::{self, Ui},
+};
+use vault_core::{
+    github::pace::Cancel,
+    index::{Change, Entry, Extent, File, Index},
+    layout::MAX_DATA,
+    object::ObjectId,
 };
 
 struct Headless(Rc<MinimalSoftwareWindow>);
@@ -43,15 +55,24 @@ fn main() {
     let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Headless(surface.clone()))).expect("first platform");
     let window = MainWindow::new().expect("a window");
-    let app = window.global::<App>();
-    app.set_install_url(vault_core::github::INSTALL_URL.into());
-    app.on_strength(|text| passphrase::strength(&text));
+    window::attach(&window, |_| {});
     window.show().expect("a visible window");
 
     let repo = || "ada/my-vault".to_owned();
     let choice = |name: &str, private| RepoChoice {
         name: name.into(),
         private,
+    };
+    let repos = |repos| Screen::Repos {
+        repos,
+        access_url: vault_core::github::INSTALL_URL.into(),
+    };
+    let index = Arc::new(sample());
+    let open = |index: &Arc<Index>, report| Screen::Open {
+        repo: repo(),
+        index: index.clone(),
+        limit: 500 << 30,
+        report,
     };
     let screens = [
         ("connect", Screen::Connect, None),
@@ -63,10 +84,10 @@ fn main() {
             },
             None,
         ),
-        ("repos-none", Screen::Repos(vec![]), None),
+        ("repos-none", repos(vec![]), None),
         (
             "repos",
-            Screen::Repos(vec![
+            repos(vec![
                 choice("ada/my-vault", true),
                 choice("ada/website", false),
                 choice("ada/thesis", true),
@@ -88,13 +109,22 @@ fn main() {
             Some("That is not the right key for this vault."),
         ),
         ("busy", Screen::Busy("Unlocking"), None),
+        ("empty", open(&Arc::default(), None), None),
+        ("open", open(&index, None), None),
         (
-            "open",
-            Screen::Open {
-                repo: repo(),
-                files: 12,
-                bytes: 170_000_000_000,
-            },
+            "finished",
+            open(
+                &index,
+                Some(Report {
+                    title: "Stopped early".into(),
+                    note: "GitHub cannot be reached. Files that finished are in the vault.".into(),
+                    failures: vec![vault_core::batch::Failure {
+                        path: "/home/ada/Trip/lock".into(),
+                        reason: "links are not stored".into(),
+                    }],
+                    reveal: Some("Film scans".into()),
+                }),
+            ),
             None,
         ),
     ];
@@ -102,17 +132,120 @@ fn main() {
         window.set_color_scheme(scheme);
         for (size, width, height) in [("", 1280, 800), ("-small", 640, 720)] {
             surface.set_size(PhysicalSize::new(width, height));
-            for (name, screen, problem) in &screens {
-                window.show_view(&View {
-                    screen: screen.clone(),
-                    problem: problem.map(str::to_owned),
-                });
+            let draw = |name: &str| {
                 slint::platform::update_timers_and_animations();
-                save(
-                    &window,
-                    &Path::new(&folder).join(format!("{name}-{theme}{size}.png")),
-                );
+                let path = Path::new(&folder).join(format!("{name}-{theme}{size}.png"));
+                save(&window, &path);
+            };
+            for (name, screen, problem) in &screens {
+                window::with(|ui| {
+                    ui.show(
+                        &window,
+                        View {
+                            screen: screen.clone(),
+                            problem: problem.map(str::to_owned),
+                        },
+                    );
+                });
+                draw(name);
             }
+            window::with(|ui| {
+                let screen = open(&index, None);
+                ui.show(
+                    &window,
+                    View {
+                        screen,
+                        problem: None,
+                    },
+                );
+            });
+            window.global::<Files>().invoke_select(1);
+            draw("selected");
+            let with_ui = |name: &str, act: &dyn Fn(&mut Ui)| {
+                window::with(|ui| act(ui));
+                draw(name);
+            };
+            with_ui("choose", &|ui| {
+                ui.show_folder(&window, Path::new("/home/ada/Pictures"), Ok(local_items()));
+            });
+            let picks = [PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")];
+            let ready = || plan(&picks, "", &index, &Cancel::default()).expect("a plan");
+            with_ui("confirm", &|ui| ui.show_plan(&window, ready()));
+            window::with(|ui| {
+                let screen = open(&index, None);
+                ui.show(
+                    &window,
+                    View {
+                        screen,
+                        problem: None,
+                    },
+                );
+            });
+            with_ui("uploading", &|ui| {
+                ui.start(&window, Arc::new(Job::upload("ui", &ready().batch)));
+            });
         }
     }
+}
+
+/// A vault like the one in the mockup.
+fn sample() -> Index {
+    let mut index = Index::default();
+    let mut number = 0;
+    for (day, (path, gib)) in [
+        ("Film scans/1987.tar", 61.4),
+        ("Wedding footage/raw.mov", 38.2),
+        ("Studio sessions/all.wav", 29.0),
+        ("Old laptop backup.tar", 19.6),
+        ("Tax records/2025.zip", 0.4),
+        ("Map tiles.mbtiles", 7.4),
+        ("Notes export.zip", 0.6),
+        ("Harbour panorama.tif", 0.8),
+        ("Sketchbook.pdf", 0.3),
+        ("Interview audio/one.flac", 0.9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let size = (gib * f64::from(1 << 30)) as u64;
+        let mut extents = Vec::new();
+        let mut left = size;
+        while left > 0 {
+            number += 1;
+            let len = left.min(MAX_DATA);
+            let id = ObjectId::parse(&format!("{number:032x}")).expect("an id");
+            index.apply(&Change::AddAsset { id, len }).expect("room");
+            extents.push(Extent {
+                asset: id,
+                offset: 0,
+                len,
+            });
+            left -= len;
+        }
+        let entry = Entry::File(File {
+            size,
+            modified: 0,
+            added: 1_772_600_000_000_000_000 + day as i64 * 2_600_000_000_000_000,
+            extents,
+        });
+        let path = path.to_owned();
+        index.apply(&Change::Put { path, entry }).expect("room");
+    }
+    index
+}
+
+fn local_items() -> Vec<Item> {
+    let item = |name: &str, folder, size| Item {
+        name: name.into(),
+        path: Path::new("/home/ada/Pictures").join(name),
+        folder,
+        size,
+        modified: 1_780_000_000_000_000_000,
+    };
+    vec![
+        item("Camera", true, 0),
+        item("Lisbon trip", true, 0),
+        item("harbour.tif", false, 812_000_000),
+        item("portrait.jpg", false, 4_200_000),
+    ]
 }

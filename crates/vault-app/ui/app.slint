@@ -7,6 +7,9 @@ export enum Page {
     recovery-key,
     unlock,
     open,
+    // Choosing files or folders on this computer.
+    local,
+    confirm,
 }
 
 export struct Repo {
@@ -22,27 +25,126 @@ export global App {
 
     in property <string> code;
     in property <string> code-address;
-    in property <string> install-url;
+    in property <string> access-url;
     in property <[Repo]> repos;
     in property <string> repo;
     in property <string> recovery-key;
     // Where the recovery key was saved, once it has been.
     in property <string> key-file;
-    in property <string> summary;
 
     callback connect();
     callback cancel-connect();
     callback list-repos();
+    // Looks for a repository the user has just added.
+    callback check-repos();
     callback choose-repo(name: string);
     callback create-vault(passphrase: string);
     callback save-recovery-key(repo: string, key: string);
     callback recovery-key-saved();
     callback unlock(passphrase: string);
     callback unlock-with-recovery-key(key: string);
-    callback lock();
     callback change-repo();
     callback sign-out();
 
     pure callback strength(passphrase: string) -> float;
     callback suggest() -> string;
+}
+
+export struct Row {
+    name: string,
+    // The folder it is in, when that is not obvious.
+    place: string,
+    size: string,
+    date: string,
+    folder: bool,
+    checked: bool,
+}
+
+export struct Cell {
+    fill: float,
+    used: bool,
+    lit: bool,
+}
+
+export struct Place {
+    name: string,
+    current: bool,
+}
+
+export enum Stage { none, running, finished }
+
+// What is in the vault.
+export global Files {
+    in property <string> vault;
+    in property <string> title;
+    in property <bool> can-go-up;
+    in property <bool> empty;
+    in-out property <string> query;
+    in property <[Row]> rows;
+    in property <int> selected: -1;
+    in property <string> chosen-name;
+    in property <string> chosen-info;
+    in property <bool> chosen-folder;
+    in property <[Cell]> cells;
+    in property <string> map-scale;
+    in property <string> map-label;
+    in property <string> usage;
+    in property <float> used;
+
+    callback select(row: int);
+    callback open(row: int);
+    callback up();
+    callback search(text: string);
+    callback add();
+    callback download();
+    callback lock();
+}
+
+export global Transfer {
+    in property <Stage> stage;
+    in property <bool> stopping;
+    in property <string> title;
+    in property <string> percent;
+    in property <float> done;
+    in property <string> info;
+    in property <string> note;
+
+    callback cancel();
+    callback dismiss();
+}
+
+// Choosing files, or a folder to save in.
+export global Local {
+    in property <bool> saving;
+    in property <string> title;
+    in property <string> path;
+    in property <bool> can-go-up;
+    in property <[Place]> places;
+    in property <[Row]> rows;
+    // Shown instead of the list.
+    in property <string> message;
+    in property <string> hint;
+    in property <string> action;
+    in property <bool> can-confirm;
+
+    callback go(place: int);
+    callback open(row: int);
+    callback toggle(row: int);
+    callback up();
+    callback cancel();
+    callback confirm();
+}
+
+// What adding the chosen files will do.
+export global Confirm {
+    in property <bool> scanning;
+    in property <string> title;
+    in property <string> info;
+    in property <string> note;
+    in property <string> warning;
+    in property <string> action;
+    in property <[float]> packs;
+
+    callback start();
+    callback cancel();
 }

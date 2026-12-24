@@ -7,7 +7,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -90,10 +90,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Vault {
-    repo: Repo,
+    pub(crate) repo: Repo,
     master: MasterKey,
     header: VaultHeader,
-    index: Index,
+    index: Arc<Index>,
     head: Option<Head>,
     commit: String,
     /// Index segments in the repository, with their blob ids. A segment we
@@ -147,7 +147,7 @@ impl Vault {
             repo,
             master,
             header,
-            index: Index::default(),
+            index: Arc::default(),
             head: None,
             commit,
             segments: BTreeMap::new(),
@@ -211,7 +211,7 @@ impl Vault {
             repo,
             master,
             header,
-            index: Index::default(),
+            index: Arc::default(),
             commit: String::new(),
             segments: BTreeMap::new(),
             sizes: BTreeMap::new(),
@@ -223,6 +223,11 @@ impl Vault {
 
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// The index as it is now, to use while the vault is busy.
+    pub fn shared_index(&self) -> Arc<Index> {
+        self.index.clone()
     }
 
     pub fn header(&self) -> &VaultHeader {
@@ -289,7 +294,7 @@ impl Vault {
         self.cache.store(&bytes, head)?;
         self.sizes = bytes.iter().map(|(id, b)| (*id, b.len() as u64)).collect();
         self.segments = segments;
-        self.index = index;
+        self.index = Arc::new(index);
         self.head = head;
         self.commit = commit;
         Ok(())
@@ -324,7 +329,7 @@ impl Vault {
             if changes.is_empty() {
                 return Ok(());
             }
-            let mut next = self.index.clone();
+            let mut next = Index::clone(&self.index);
             for change in &*changes {
                 next.apply(change)?;
             }
@@ -347,7 +352,7 @@ impl Vault {
                         self.segments.insert(segment.id, None);
                         self.sizes.insert(segment.id, segment.bytes.len() as u64);
                     }
-                    self.index = next;
+                    self.index = Arc::new(next);
                     self.head = Some(head);
                     self.commit = commit;
                     self.cache.add(&new, &replaces, head)?;
@@ -439,7 +444,7 @@ impl Vault {
         batch: &Batch,
         options: UploadOptions,
         progress: &Progress,
-    ) -> UploadResult {
+    ) -> TransferResult {
         let next = AtomicU64::new(0);
         let stop = AtomicBool::new(false);
         let repo = self.repo.cancelled_by(options.cancel.clone());
@@ -498,7 +503,7 @@ impl Vault {
         if let Err(e) = self.save_uploaded(batch.take_changes(options.now)) {
             stopped.get_or_insert(e);
         }
-        UploadResult {
+        TransferResult {
             failures: batch.failures(),
             stopped,
         }
@@ -526,9 +531,9 @@ pub struct UploadOptions {
     pub cancel: Cancel,
 }
 
-/// Bytes sent so far, for showing progress. Falls back when a try fails.
+/// Bytes sent or received so far, for showing progress. Falls back when a try fails.
 #[derive(Default)]
-pub struct Progress(AtomicU64);
+pub struct Progress(pub(crate) AtomicU64);
 
 impl Progress {
     pub fn sent(&self) -> u64 {
@@ -536,10 +541,10 @@ impl Progress {
     }
 }
 
-pub struct UploadResult {
+pub struct TransferResult {
     /// Files that were skipped.
     pub failures: Vec<Failure>,
-    /// Why the upload ended early, if it did.
+    /// Why it ended early, if it did.
     pub stopped: Option<Error>,
 }
 

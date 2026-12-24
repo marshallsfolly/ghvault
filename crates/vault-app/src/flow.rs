@@ -1,23 +1,40 @@
-//! What happens between starting the app and having a vault open.
+//! Everything the app does that can be slow, and which screen follows.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use vault_core::{
     Error, Result,
+    batch::Failure,
+    download::{Wanted, local_path, unused},
     github::{
+        INSTALL_URL,
         client::Client,
         pace::Cancel,
         repo::{Repo, RepoInfo},
     },
-    index::Entry,
+    index::{Entry, Index},
     keys::RecoveryKey,
     login::LoginFile,
-    vault::{Known, Unlock, Vault},
+    vault::{Known, TransferResult, Unlock, UploadOptions, Vault},
 };
 use zeroize::Zeroizing;
 
 use crate::{
+    browse::name,
+    local::Plan,
     passphrase,
-    storage::{Folders, Settings},
+    storage::{DEFAULT_LIMIT, Folders, Settings},
+    transfer::{Job, Report},
 };
+
+/// Large assets fill a home connection with few at once, and small ones gain
+/// from a few more.
+const UPLOADS_AT_ONCE: usize = 3;
+const DOWNLOADS_AT_ONCE: usize = 4;
 
 pub type Secret = Zeroizing<String>;
 
@@ -25,11 +42,23 @@ pub enum Command {
     Start,
     Connect(Cancel),
     ListRepos,
+    /// Looks quietly for a repository the user has just let the app use, and
+    /// carries on with it.
+    CheckRepos,
     ChooseRepo(String),
     CreateVault(Secret),
     RecoveryKeySaved,
     Unlock(Secret),
     UnlockWithRecoveryKey(Secret),
+    /// Stores planned files.
+    Upload(Plan, Arc<Job>),
+    /// Saves a file or folder from the vault into a folder on this computer.
+    Download {
+        path: String,
+        to: PathBuf,
+        job: Arc<Job>,
+    },
+    SetLimit(u64),
     Lock,
     /// Go back and pick another repository.
     ChangeRepo,
@@ -53,7 +82,11 @@ pub enum Screen {
         code: String,
         address: String,
     },
-    Repos(Vec<RepoChoice>),
+    Repos {
+        repos: Vec<RepoChoice>,
+        /// Where the user gives the app access to one.
+        access_url: String,
+    },
     NewPassphrase {
         repo: String,
     },
@@ -66,8 +99,11 @@ pub enum Screen {
     },
     Open {
         repo: String,
-        files: usize,
-        bytes: u64,
+        index: Arc<Index>,
+        /// Most bytes the user wants stored.
+        limit: u64,
+        /// How a transfer went, if one just ended.
+        report: Option<Report>,
     },
 }
 
@@ -82,28 +118,50 @@ pub struct Flow {
     client: Client,
     folders: Folders,
     login: LoginFile,
+    limit: u64,
     repo: Option<RepoInfo>,
     /// The latest list, to look up the one the user picks.
     repos: Vec<RepoInfo>,
+    access_url: String,
+    /// The user is looking at the list of repositories.
+    choosing: bool,
     vault: Option<Vault>,
 }
 
 impl Flow {
     /// `login` must be the store that `client` was made with.
     pub fn new(client: Client, folders: Folders, login: LoginFile) -> Self {
+        let settings = folders.load();
         Self {
             client,
-            repo: folders.load().repo,
+            repo: settings.repo,
+            limit: settings.limit.unwrap_or(DEFAULT_LIMIT),
             folders,
             login,
             repos: Vec::new(),
+            access_url: INSTALL_URL.to_owned(),
+            choosing: false,
             vault: None,
         }
     }
 
     /// Carries out a command, showing progress and then where it led. Blocks,
     /// so call it off the UI thread.
-    pub fn handle(&mut self, command: Command, show: &mut dyn FnMut(View)) {
+    pub fn handle(&mut self, mut command: Command, show: &mut dyn FnMut(View)) {
+        if matches!(command, Command::CheckRepos) {
+            match self.new_repos() {
+                None => return,
+                Some(new) => match <[String; 1]>::try_from(new) {
+                    Ok([name]) => command = Command::ChooseRepo(name),
+                    Err(_) => {
+                        return show(View {
+                            screen: self.repos_screen(),
+                            problem: None,
+                        });
+                    }
+                },
+            }
+        }
         let retry = match &command {
             Command::CreateVault(_) => self
                 .repo
@@ -114,8 +172,13 @@ impl Flow {
                 .clone()
                 .map(|r| Screen::Unlock { repo: r.full_name }),
             Command::ListRepos | Command::ChooseRepo(_) | Command::ChangeRepo => {
-                Some(Screen::Repos(self.choices()))
+                Some(self.repos_screen())
             }
+            // The vault is still open.
+            Command::RecoveryKeySaved
+            | Command::SetLimit(_)
+            | Command::Upload(..)
+            | Command::Download { .. } => self.opened(None).ok(),
             _ => None,
         };
         let mut busy = |screen| {
@@ -145,7 +208,7 @@ impl Flow {
             },
             // Someone deleted the vault, or made one, since we last looked.
             Err(Error::NoVault) => View {
-                screen: Screen::Repos(self.choices()),
+                screen: self.repos_screen(),
                 problem: Some("That repository no longer has a vault in it.".into()),
             },
             Err(Error::VaultExists) => View {
@@ -157,6 +220,7 @@ impl Flow {
                 problem: Some(explain(&e)),
             },
         };
+        self.choosing = matches!(view.screen, Screen::Repos { .. });
         show(view);
     }
 
@@ -181,7 +245,7 @@ impl Flow {
                     None => self.list_repos(busy),
                 }
             }
-            Command::ListRepos => self.list_repos(busy),
+            Command::ListRepos | Command::CheckRepos => self.list_repos(busy),
             Command::ChooseRepo(name) => {
                 let chosen = self.repos.iter().find(|r| r.full_name == name && r.private);
                 let chosen = chosen.cloned().ok_or(Error::NoVault)?;
@@ -211,13 +275,26 @@ impl Flow {
                     key: recovery.to_text(),
                 })
             }
-            Command::RecoveryKeySaved => self.opened(),
+            Command::RecoveryKeySaved => self.opened(None),
             Command::Unlock(passphrase) => self.unlock(Unlock::Passphrase(&passphrase), busy),
             Command::UnlockWithRecoveryKey(text) => {
                 let key = RecoveryKey::from_text(&text).ok_or_else(|| {
                     Error::Io("That recovery key has a typing mistake or a missing part.".into())
                 })?;
                 self.unlock(Unlock::RecoveryKey(&key), busy)
+            }
+            Command::Upload(plan, job) => {
+                let report = self.upload(&plan, &job)?;
+                self.opened(Some(report))
+            }
+            Command::Download { path, to, job } => {
+                let report = self.download(&path, &to, &job)?;
+                self.opened(Some(report))
+            }
+            Command::SetLimit(limit) => {
+                self.limit = limit;
+                self.remember()?;
+                self.opened(None)
             }
             Command::Lock => {
                 self.vault = None;
@@ -237,25 +314,52 @@ impl Flow {
                 self.vault = None;
                 self.repo = None;
                 self.repos.clear();
-                self.folders.save(&Settings::default())?;
+                self.remember()?;
                 self.client.auth().sign_out()?;
                 Ok(Screen::Connect)
             }
         }
     }
 
-    fn choices(&self) -> Vec<RepoChoice> {
+    fn repos_screen(&self) -> Screen {
         let choice = |r: &RepoInfo| RepoChoice {
             name: r.full_name.clone(),
             private: r.private,
         };
-        self.repos.iter().map(choice).collect()
+        Screen::Repos {
+            repos: self.repos.iter().map(choice).collect(),
+            access_url: self.access_url.clone(),
+        }
+    }
+
+    /// Names of private repositories that have appeared since the last look, or
+    /// `None` if nothing changed.
+    fn new_repos(&mut self) -> Option<Vec<String>> {
+        if !self.choosing {
+            return None;
+        }
+        // The user is on GitHub's site, so a passing problem is not news.
+        let found = self.client.repositories().ok()?;
+        if found == self.repos {
+            return None;
+        }
+        let known = std::mem::replace(&mut self.repos, found);
+        let is_new = |r: &&RepoInfo| r.private && !known.iter().any(|k| k.full_name == r.full_name);
+        let new = self.repos.iter().filter(is_new);
+        Some(new.map(|r| r.full_name.clone()).collect())
     }
 
     fn list_repos(&mut self, busy: &mut dyn FnMut(Screen)) -> Result<Screen> {
         busy(Screen::Busy("Finding your repositories"));
         self.repos = self.client.repositories()?;
-        Ok(Screen::Repos(self.choices()))
+        // The direct page is for the first time. After that GitHub has a page of
+        // its own for changing the choice.
+        self.access_url = match self.repos.is_empty() {
+            true => self.client.permission_url().ok(),
+            false => None,
+        }
+        .unwrap_or_else(|| INSTALL_URL.to_owned());
+        Ok(self.repos_screen())
     }
 
     fn current(&self) -> Result<(Repo, String)> {
@@ -266,6 +370,7 @@ impl Flow {
     fn remember(&self) -> Result<()> {
         self.folders.save(&Settings {
             repo: self.repo.clone(),
+            limit: Some(self.limit),
         })
     }
 
@@ -300,7 +405,7 @@ impl Flow {
         self.vault = Some(vault);
         // Only a convenience, so not worth refusing to open the vault for.
         let _ = self.remember();
-        self.opened()
+        self.opened(None)
     }
 
     fn keep_login(&self, vault: &Vault) {
@@ -317,19 +422,122 @@ impl Flow {
         }
     }
 
-    fn opened(&self) -> Result<Screen> {
+    fn opened(&self, report: Option<Report>) -> Result<Screen> {
         let (_, repo) = self.current()?;
         let vault = self.vault.as_ref().ok_or(Error::NoVault)?;
-        let sizes = vault
-            .index()
-            .entries()
-            .filter_map(|(_, entry)| match entry {
-                Entry::File(file) => Some(file.size),
-                Entry::Folder => None,
-            });
-        let (files, bytes) = sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size));
-        Ok(Screen::Open { repo, files, bytes })
+        Ok(Screen::Open {
+            repo,
+            index: vault.shared_index(),
+            limit: self.limit,
+            report,
+        })
     }
+
+    fn upload(&mut self, plan: &Plan, job: &Job) -> Result<Report> {
+        let vault = self.vault.as_mut().ok_or(Error::NoVault)?;
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let options = UploadOptions {
+            at_once: UPLOADS_AT_ONCE,
+            now: now.map_or(0, |d| d.as_nanos() as i64),
+            cancel: job.cancel.clone(),
+        };
+        let mut result = vault.upload(&plan.batch, options, &job.progress);
+        if result.stopped.is_none() {
+            result.stopped = vault.save(plan.folder_changes()).err();
+        }
+        result.failures.extend(plan.skipped.iter().cloned());
+        let done = match plan.batch.asset_count() {
+            1 => "1 asset added.".to_owned(),
+            n => format!("{n} assets added."),
+        };
+        Ok(Report {
+            reveal: plan.top.clone(),
+            ..report(
+                result,
+                (&format!("{} is stored", plan.name), &done),
+                "Files that finished are in the vault. Add the same files again to carry on.",
+            )
+        })
+    }
+
+    fn download(&self, path: &str, to: &Path, job: &Job) -> Result<Report> {
+        let vault = self.vault.as_ref().ok_or(Error::NoVault)?;
+        let index = vault.index();
+        let root = unused(&local_path(to, name(path)));
+        let mut wanted = Vec::new();
+        let mut folders = Vec::new();
+        if let Some(Entry::File(file)) = index.get(path) {
+            wanted.push(Wanted {
+                file: file.clone(),
+                to: root.clone(),
+            });
+        }
+        for (inner, entry) in index.under(path) {
+            let to = local_path(&root, &inner[path.len() + 1..]);
+            match entry {
+                Entry::File(file) => wanted.push(Wanted {
+                    file: file.clone(),
+                    to,
+                }),
+                Entry::Folder => folders.push(to),
+            }
+        }
+        if index.get(path) == Some(&Entry::Folder) {
+            folders.push(root.clone());
+        }
+        let made = folders.iter().try_for_each(std::fs::create_dir_all);
+        let result = match made {
+            Ok(()) => vault.download(&wanted, DOWNLOADS_AT_ONCE, &job.cancel, &job.progress),
+            Err(e) => TransferResult {
+                failures: Vec::new(),
+                stopped: Some(e.into()),
+            },
+        };
+        Ok(report(
+            result,
+            (
+                &format!("{} is saved", name(path)),
+                &format!("It is in {}.", root.display()),
+            ),
+            &format!("Files that finished are in {}.", to.display()),
+        ))
+    }
+}
+
+/// Describes how a transfer ended. `kept` says what is left if it stopped.
+fn report(result: TransferResult, (title, note): (&str, &str), kept: &str) -> Report {
+    let TransferResult { failures, stopped } = result;
+    let (title, note) = match stopped {
+        None => (title.to_owned(), note.to_owned()),
+        Some(Error::Cancelled) => ("Cancelled".to_owned(), kept.to_owned()),
+        Some(e) => (
+            "Stopped early".to_owned(),
+            format!("{} {kept}", explain(&e)),
+        ),
+    };
+    Report {
+        title,
+        note,
+        failures,
+        reveal: None,
+    }
+}
+
+/// A short list of what was left out.
+pub fn describe(failures: &[Failure]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = match failures.len() {
+        0 => return String::new(),
+        1 => "1 file was left out:".to_owned(),
+        n => format!("{n} files were left out:"),
+    };
+    for failure in &failures[..failures.len().min(SHOWN)] {
+        text += &format!("\n{}: {}", failure.path, failure.reason);
+    }
+    if failures.len() > SHOWN {
+        text += &format!("\nand {} more", failures.len() - SHOWN);
+    }
+    text
 }
 
 /// The unlock screen, or the first one if no vault is known.
@@ -349,6 +557,7 @@ fn explain(error: &Error) -> String {
         Error::Offline(_) => {
             "GitHub cannot be reached. Check your connection and try again.".into()
         }
+        Error::SignedOut => "Your GitHub login has ended. Lock the vault and connect again.".into(),
         Error::RateLimited => "GitHub is busy limiting requests. Try again in a while.".into(),
         Error::Http {
             status: 403 | 404, ..

@@ -3,6 +3,7 @@
 //! The format is specified in `docs/vault-format.md`.
 
 pub mod batch;
+pub mod download;
 mod error;
 pub mod github;
 pub mod header;

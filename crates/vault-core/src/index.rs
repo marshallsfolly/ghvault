@@ -97,7 +97,7 @@ fn rebased(path: &str, from: &str, to: &str) -> Option<String> {
 }
 
 /// `photo.jpg` becomes `photo (2).jpg`.
-fn numbered(path: &str, n: u32) -> String {
+pub fn numbered(path: &str, n: u32) -> String {
     let name_start = path.rfind('/').map_or(0, |i| i + 1);
     let (stem, extension) = match path[name_start..].rfind('.') {
         Some(dot) if dot > 0 => path.split_at(name_start + dot),
@@ -140,16 +140,26 @@ impl Index {
         matches!(self.get(path), Some(Entry::File(_)))
     }
 
-    /// Paths inside a folder, at any depth.
-    fn inside(&self, folder: &str) -> impl Iterator<Item = &String> {
-        let prefix = format!("{folder}/");
+    /// Everything inside a folder, at any depth, in path order. An empty path
+    /// means the whole vault.
+    pub fn under(&self, folder: &str) -> impl Iterator<Item = (&str, &Entry)> {
+        let prefix = match folder {
+            "" => String::new(),
+            _ => format!("{folder}/"),
+        };
         self.entries
             .range(prefix.clone()..)
-            .map(|(path, _)| path)
-            .take_while(move |path| path.starts_with(&prefix))
+            .map(|(path, entry)| (path.as_str(), entry))
+            .take_while(move |(path, _)| path.starts_with(&prefix))
     }
 
-    fn is_used(&self, path: &str) -> bool {
+    /// Paths inside a folder, at any depth.
+    fn inside(&self, folder: &str) -> impl Iterator<Item = &str> {
+        self.under(folder).map(|(path, _)| path)
+    }
+
+    /// Whether there is a file or folder here.
+    pub fn is_used(&self, path: &str) -> bool {
         self.get(path).is_some() || self.inside(path).next().is_some()
     }
 
@@ -241,7 +251,7 @@ impl Index {
                 if !free || !self.is_used(from) {
                     return Err(Error::Conflict);
                 }
-                let mut paths: Vec<String> = self.inside(from).cloned().collect();
+                let mut paths: Vec<String> = self.inside(from).map(str::to_owned).collect();
                 paths.push(from.clone());
                 for path in paths {
                     // The folder itself often has no entry of its own.
@@ -257,7 +267,7 @@ impl Index {
     }
 
     /// The nearest unused path, numbering whichever part is in the way.
-    fn unused_path(&self, path: &str) -> String {
+    pub fn unused_path(&self, path: &str) -> String {
         let mut path = path.to_owned();
         loop {
             let blocker = ancestors(&path)

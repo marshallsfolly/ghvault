@@ -8,6 +8,7 @@ use serde_json::json;
 use ureq::http::Method;
 
 use super::{
+    INSTALL_URL,
     client::{Client, JSON, read_json},
     pace::Cancel,
 };
@@ -51,6 +52,19 @@ pub struct RemoteAsset {
 pub(crate) struct Link(String);
 
 impl Client {
+    /// The page where the user picks which repository the app may use, without
+    /// GitHub first asking which account they mean.
+    pub fn permission_url(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct User {
+            id: u64,
+        }
+        let User { id } = self.get("/user")?;
+        Ok(format!(
+            "{INSTALL_URL}/permissions?suggested_target_id={id}"
+        ))
+    }
+
     /// Repositories the user has given the app access to.
     pub fn repositories(&self) -> Result<Vec<RepoInfo>> {
         #[derive(Deserialize)]

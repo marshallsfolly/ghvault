@@ -1,16 +1,17 @@
 import { AboutSlint, Palette } from "std-widgets.slint";
-import { App, Page, Repo } from "app.slint";
+import {
+    App, Cell, Confirm, Files, Local, Page, Place, Repo, Row, Stage, Transfer
+} from "app.slint";
 import { Theme } from "theme.slint";
 import {
-    BusyPage, CodePage, ConnectPage, NewPassphrasePage, OpenPage, RecoveryKeyPage, ReposPage,
-    UnlockPage
+    BusyPage, CodePage, ConnectPage, NewPassphrasePage, RecoveryKeyPage, ReposPage, UnlockPage
 } from "pages.slint";
+import { BrowsePage, ConfirmPage, LocalPage } from "browse.slint";
 
-export { App, Page, Repo }
+export { App, Cell, Confirm, Files, Local, Page, Place, Repo, Row, Stage, Transfer }
 
-// The vault as a field of sealed blocks, which light up once it is open.
+// The vault as a field of sealed blocks.
 component SealedBlocks inherits Rectangle {
-    in property <bool> open;
     property <length> pitch: max(root.width / 9.5, root.height / 9.5);
 
     clip: true;
@@ -21,9 +22,8 @@ component SealedBlocks inherits Rectangle {
         width: root.pitch - 10px;
         height: root.pitch - 10px;
         border-radius: Theme.radius;
-        background: root.open ? Theme.accent : Theme.cell;
+        background: Theme.cell;
         opacity: 0.3 + Math.mod(i * 37, 11) / 16;
-        animate background { duration: Theme.quick; delay: Math.mod(i, 10) * 25ms; }
     }
 }
 
@@ -39,7 +39,11 @@ export component MainWindow inherits Window {
     default-font-family: "Inter Variable";
     default-font-size: 15px;
 
-    HorizontalLayout {
+    if App.page == Page.open: BrowsePage { }
+    if App.page == Page.local: LocalPage { }
+    if App.page == Page.confirm: ConfirmPage { }
+
+    if App.page != Page.open && App.page != Page.local && App.page != Page.confirm: HorizontalLayout {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -71,11 +75,9 @@ export component MainWindow inherits Window {
                 if App.page == Page.new-passphrase: NewPassphrasePage { }
                 if App.page == Page.recovery-key: RecoveryKeyPage { }
                 if App.page == Page.unlock: UnlockPage { }
-                if App.page == Page.open: OpenPage { }
             }
 
-            // Required by Slint's royalty-free licence. It moves to an About
-            // page once there is one.
+            // Required by Slint's royalty-free licence.
             if App.page == Page.connect: HorizontalLayout {
                 alignment: start;
 
@@ -86,8 +88,6 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.width >= 1000px: SealedBlocks {
-            open: App.page == Page.open;
-        }
+        if root.width >= 1000px: SealedBlocks { }
     }
 }

@@ -48,6 +48,8 @@ pub enum Fault {
     LoseReply,
     /// Damage the uploaded bytes.
     Damage,
+    /// Cut the connection half way through the reply.
+    Cut,
 }
 
 pub struct Asset {
@@ -289,6 +291,10 @@ fn serve(stream: &TcpStream, state: &Mutex<State>, base: &str) -> Option<()> {
             write!(output, "{name}: {value}\r\n").ok()?;
         }
         write!(output, "Content-Length: {}\r\n\r\n", reply.body.len()).ok()?;
+        if matches!(fault, Some(Fault::Cut)) {
+            output.write_all(&reply.body[..reply.body.len() / 2]).ok()?;
+            return None;
+        }
         output.write_all(&reply.body).ok()?;
     }
 }
@@ -369,6 +375,7 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
     }
 
     match path {
+        "/user" => return ok(json!({ "id": 42, "login": "me" })),
         "/user/installations" => return ok(json!({ "installations": [{ "id": 7 }] })),
         "/user/installations/7/repositories" => {
             return ok(json!({ "repositories": state.repositories }));

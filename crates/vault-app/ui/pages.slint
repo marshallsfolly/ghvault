@@ -99,6 +99,22 @@ export component CodePage inherits PageLayout {
 }
 
 export component ReposPage inherits PageLayout {
+    // The user has gone to GitHub, so watch for what they do there.
+    property <bool> waiting;
+
+    function visit(url: string) {
+        Platform.open-url(url);
+        root.waiting = true;
+    }
+
+    Timer {
+        interval: 4s;
+        running: root.waiting;
+        triggered => {
+            App.check-repos();
+        }
+    }
+
     Title {
         text: App.repos.length == 0 ? "Give your vault a home" : "Choose a repository";
     }
@@ -107,45 +123,36 @@ export component ReposPage inherits PageLayout {
         spacing: 20px;
 
         Body {
-            text: "Create an empty private repository, then let GHVault use that one repository and nothing else.";
+            text: "GHVault keeps everything in one private repository, and can't see any others.";
         }
 
         Button {
             text: "1. Create a private repository";
             kind: ButtonKind.outline;
             clicked => {
-                Platform.open-url("https://github.com/new?name=my-vault&visibility=private");
+                root.visit("https://github.com/new?name=my-vault&visibility=private");
             }
         }
 
         Button {
-            text: "2. Give GHVault access to it";
+            text: "2. Let GHVault use it";
             kind: ButtonKind.outline;
             clicked => {
-                Platform.open-url(App.install-url);
+                root.visit(App.access-url);
             }
+        }
+
+        Note {
+            text: "For step 2, pick \"Only select repositories\" on GitHub, choose your new one, then press Install. This page moves on by itself.";
         }
     }
 
     if App.repos.length > 0: VerticalLayout {
         spacing: 20px;
 
-        if App.repos.length > 1: VerticalLayout {
-            spacing: 4px;
-
-            Body {
-                color: Theme.warning;
-                text: "GHVault can reach \{App.repos.length} repositories, but it only needs the one that holds your vault.";
-            }
-
-            Button {
-                text: "Limit access on GitHub";
-                kind: ButtonKind.quiet;
-                align: left;
-                clicked => {
-                    Platform.open-url(App.install-url);
-                }
-            }
+        if App.repos.length > 1: Body {
+            color: Theme.warning;
+            text: "GHVault can reach \{App.repos.length} repositories, but it only needs the one that holds your vault.";
         }
 
         ScrollView {
@@ -217,16 +224,37 @@ export component ReposPage inherits PageLayout {
         }
     }
 
-    if App.repos.length == 0: Note {
-        text: "If your browser doesn't open, go to github.com/new, then to " + App.install-url;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 20px;
+
+        if App.repos.length > 0: Button {
+            text: "New repository";
+            kind: ButtonKind.quiet;
+            clicked => {
+                root.visit("https://github.com/new?name=my-vault&visibility=private");
+            }
+        }
+
+        if App.repos.length > 0: Button {
+            text: "Change access";
+            kind: ButtonKind.quiet;
+            clicked => {
+                root.visit(App.access-url);
+            }
+        }
+
+        Button {
+            text: "Check again";
+            kind: ButtonKind.quiet;
+            clicked => {
+                App.list-repos();
+            }
+        }
     }
 
-    Button {
-        text: "Check again";
-        kind: App.repos.length == 0 ? ButtonKind.primary : ButtonKind.quiet;
-        clicked => {
-            App.list-repos();
-        }
+    if App.repos.length == 0: Note {
+        text: "If your browser doesn't open, go to github.com/new, then to " + App.access-url;
     }
 }
 
@@ -490,24 +518,6 @@ export component UnlockPage inherits PageLayout {
 
     init => {
         key.focus();
-    }
-}
-
-// Stands in until the file browser is built.
-export component OpenPage inherits PageLayout {
-    Title {
-        text: "Your vault is open";
-    }
-
-    Body {
-        text: App.repo + "\n" + App.summary;
-    }
-
-    Button {
-        text: "Lock vault";
-        clicked => {
-            App.lock();
-        }
     }
 }
 

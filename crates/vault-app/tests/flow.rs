@@ -4,14 +4,24 @@
 #[allow(dead_code)]
 mod github;
 
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use github::{Fault, GitHub, repository};
 use vault_app::{
     flow::{Command, Flow, Screen, Secret, View},
-    storage::{Folders, save_recovery_key},
+    local::{Plan, plan},
+    storage::{DEFAULT_LIMIT, Folders, save_recovery_key},
+    transfer::{Job, Report},
 };
-use vault_core::{github::pace::Cancel, login::LoginFile};
+use vault_core::{
+    github::{INSTALL_URL, pace::Cancel},
+    index::Index,
+    login::LoginFile,
+};
 
 const PASSPHRASE: &str = "orbit velvet canyon mango thirteen";
 
@@ -111,7 +121,7 @@ fn a_new_user_gets_from_start_to_an_open_vault() {
             .iter()
             .any(|v| matches!(&v.screen, Screen::Code { code, .. } if code == "ABCD-1234"))
     );
-    let Screen::Repos(repos) = &views.last().unwrap().screen else {
+    let Screen::Repos { repos, .. } = &views.last().unwrap().screen else {
         panic!("{views:?}");
     };
     assert_eq!(repos[0].name, "me/vault");
@@ -126,7 +136,7 @@ fn a_new_user_gets_from_start_to_an_open_vault() {
     let screen = computer.go(Command::CreateVault(secret(PASSPHRASE)));
     assert!(matches!(screen, Screen::RecoveryKey { .. }));
     let screen = computer.go(Command::RecoveryKeySaved);
-    assert!(matches!(screen, Screen::Open { files: 0, .. }));
+    assert!(matches!(screen, Screen::Open { index, .. } if index.entries().count() == 0));
 
     assert_eq!(computer.go(Command::Lock), unlock());
     computer.restart(&github);
@@ -169,12 +179,12 @@ fn public_repositories_cannot_be_chosen() {
     let github = GitHub::start();
     github.state().repositories = vec![repository("me/public", false)];
     let mut computer = Computer::new(&github, "public");
-    let Screen::Repos(repos) = computer.connect() else {
+    let Screen::Repos { repos, .. } = computer.connect() else {
         panic!("expected repositories");
     };
     assert!(!repos[0].private);
     let (screen, _) = computer.fails(Command::ChooseRepo("me/public".into()));
-    assert!(matches!(screen, Screen::Repos(_)));
+    assert!(matches!(screen, Screen::Repos { .. }));
 }
 
 #[test]
@@ -215,7 +225,7 @@ fn signing_out_forgets_the_login_and_the_repository() {
     assert!(!computer.folders.login.exists());
     computer.restart(&github);
     assert_eq!(computer.go(Command::Start), Screen::Connect);
-    assert!(matches!(computer.connect(), Screen::Repos(_)));
+    assert!(matches!(computer.connect(), Screen::Repos { .. }));
 }
 
 #[test]
@@ -265,4 +275,226 @@ fn saved_recovery_keys_never_replace_each_other() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(first.metadata().unwrap().permissions().mode() & 0o077, 0);
     }
+}
+
+/// An empty folder with the user's own files.
+fn user_folder(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("user")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(path: &Path, contents: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+/// Everything below a folder: contents for files, `None` for folders.
+fn tree(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![folder.to_owned()];
+    while let Some(next) = open.pop() {
+        for entry in std::fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            let contents = match path.is_dir() {
+                true => {
+                    open.push(path.clone());
+                    None
+                }
+                false => Some(std::fs::read(&path).unwrap()),
+            };
+            found.insert(path.strip_prefix(folder).unwrap().to_owned(), contents);
+        }
+    }
+    found
+}
+
+fn opened(screen: Screen) -> (Arc<Index>, u64, Option<Report>) {
+    match screen {
+        Screen::Open {
+            index,
+            limit,
+            report,
+            ..
+        } => (index, limit, report),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn scan(picks: &[PathBuf], into: &str, index: &Index) -> Plan {
+    plan(picks, into, index, &Cancel::default()).unwrap()
+}
+
+impl Computer {
+    fn unlock(&mut self) -> Arc<Index> {
+        opened(self.go(Command::Unlock(secret(PASSPHRASE)))).0
+    }
+
+    fn upload(&mut self, plan: Plan) -> (Arc<Index>, Report) {
+        let job = Arc::new(Job::upload(&plan.name, &plan.batch));
+        let (index, _, report) = opened(self.go(Command::Upload(plan, job.clone())));
+        let report = report.expect("a report");
+        if report.title.ends_with("is stored") {
+            assert_eq!(job.done(), 1.0);
+            assert!(job.arriving().unwrap().iter().all(|a| *a == 1.0));
+        }
+        (index, report)
+    }
+
+    fn download(&mut self, path: &str, to: &Path, size: u64) -> Report {
+        let job = Arc::new(Job::download(path, size));
+        let command = Command::Download {
+            path: path.into(),
+            to: to.to_owned(),
+            job: job.clone(),
+        };
+        let report = opened(self.go(command)).2.expect("a report");
+        assert_eq!(job.left(), 0);
+        report
+    }
+}
+
+#[test]
+fn a_folder_goes_in_and_comes_back_the_same() {
+    let github = GitHub::start();
+    let mut computer = Computer::new(&github, "round-trip");
+    set_up(&mut computer);
+
+    let mine = user_folder("round-trip");
+    let trip = mine.join("Trip");
+    write(&trip.join("day 1/a.jpg"), &[7; 3000]);
+    write(&trip.join("day 1/b.txt"), b"hello");
+    write(&trip.join("empty.txt"), b"");
+    std::fs::create_dir_all(trip.join("nothing here")).unwrap();
+    let original = tree(&trip);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&trip, trip.join("loop")).unwrap();
+
+    let first = scan(std::slice::from_ref(&trip), "", &Index::default());
+    assert_eq!(
+        (first.batch.file_count(), first.batch.asset_count()),
+        (3, 1)
+    );
+    let (index, report) = computer.upload(first);
+    assert_eq!(report.title, "Trip is stored");
+    assert_eq!(report.reveal.as_deref(), Some("Trip"));
+    #[cfg(unix)]
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(index.get("Trip/day 1/b.txt").is_some());
+
+    // Back out on another computer, twice, into the same place.
+    let mut other = Computer::new(&github, "round-trip-other");
+    other.connect();
+    other.go(choose());
+    let index = {
+        let unlocked = other.unlock();
+        assert_eq!(unlocked, index);
+        unlocked
+    };
+    let to = user_folder("round-trip-to");
+    for name in ["Trip", "Trip (2)"] {
+        let report = other.download("Trip", &to, 3005);
+        assert_eq!(report.title, "Trip is saved");
+        assert!(report.note.contains(name));
+        assert_eq!(tree(&to.join(name)), original);
+    }
+    other.download("Trip/day 1/b.txt", &to, 5);
+    assert_eq!(std::fs::read(to.join("b.txt")).unwrap(), b"hello");
+
+    // Downloaded files count as the same ones, so nothing is stored twice.
+    let again = scan(&[to.join("Trip")], "", &index);
+    assert!(again.is_empty());
+    assert_eq!(again.already, 3);
+
+    // A different file with the same name is kept beside the old one.
+    write(&trip.join("day 1/b.txt"), b"changed");
+    let changed = scan(std::slice::from_ref(&trip), "", &index);
+    assert_eq!((changed.batch.file_count(), changed.already), (1, 2));
+    let (index, _) = other.upload(changed);
+    assert!(index.get("Trip/day 1/b.txt").is_some());
+    assert!(index.get("Trip/day 1/b (2).txt").is_some());
+    assert!(scan(&[trip], "", &index).is_empty(), "numbered again");
+}
+
+#[test]
+fn a_cancelled_or_broken_transfer_leaves_the_vault_open() {
+    let github = GitHub::start();
+    let mut computer = Computer::new(&github, "cancelled");
+    set_up(&mut computer);
+    let mine = user_folder("cancelled");
+    write(&mine.join("a.txt"), b"hello");
+    let picks = [mine.join("a.txt")];
+
+    let plan = scan(&picks, "Notes", &Index::default());
+    let job = Arc::new(Job::upload(&plan.name, &plan.batch));
+    job.cancel.cancel();
+    let (index, _, report) = opened(computer.go(Command::Upload(plan, job)));
+    assert_eq!(report.unwrap().title, "Cancelled");
+    assert_eq!(index.entries().count(), 0);
+
+    github.fail("/uploads/", Fault::Reply(400, vec![], "no"));
+    let (_, report) = computer.upload(scan(&picks, "Notes", &index));
+    assert_eq!(report.title, "Stopped early");
+    let (index, report) = computer.upload(scan(&picks, "Notes", &index));
+    assert_eq!(report.title, "a.txt is stored");
+    assert!(index.get("Notes/a.txt").is_some());
+
+    let job = Arc::new(Job::download("a.txt", 5));
+    job.cancel.cancel();
+    let to = user_folder("cancelled-to");
+    let (_, _, report) = opened(computer.go(Command::Download {
+        path: "Notes/a.txt".into(),
+        to: to.clone(),
+        job,
+    }));
+    assert_eq!(report.unwrap().title, "Cancelled");
+    assert!(tree(&to).is_empty());
+}
+
+#[test]
+fn a_repository_added_on_github_is_picked_up_by_itself() {
+    let github = GitHub::start();
+    github.state().repositories.clear();
+    let mut computer = Computer::new(&github, "picked-up");
+    let Screen::Repos { repos, access_url } = computer.connect() else {
+        panic!("expected repositories");
+    };
+    assert!(repos.is_empty());
+    assert!(access_url.ends_with("/permissions?suggested_target_id=42"));
+
+    assert!(computer.all(Command::CheckRepos).is_empty(), "nothing new");
+    github.state().repositories = vec![repository("me/vault", true)];
+    let screen = computer.go(Command::CheckRepos);
+    assert!(matches!(screen, Screen::NewPassphrase { .. }));
+
+    // A late check must not pull the user back.
+    github.state().repositories.clear();
+    assert!(computer.all(Command::CheckRepos).is_empty());
+
+    // With several there is a choice to make.
+    computer.go(Command::ChangeRepo);
+    github.state().repositories = vec![repository("me/vault", true), repository("me/b", true)];
+    let Screen::Repos { repos, .. } = computer.go(Command::CheckRepos) else {
+        panic!("expected repositories");
+    };
+    assert_eq!(repos.len(), 2);
+    let Screen::Repos { access_url, .. } = computer.go(Command::ListRepos) else {
+        panic!("expected repositories");
+    };
+    assert_eq!(access_url, INSTALL_URL);
+}
+
+#[test]
+fn the_size_limit_is_remembered() {
+    let github = GitHub::start();
+    let mut computer = Computer::new(&github, "limit");
+    set_up(&mut computer);
+    let raised = DEFAULT_LIMIT * 2;
+    assert_eq!(opened(computer.go(Command::SetLimit(raised))).1, raised);
+    computer.restart(&github);
+    let screen = computer.go(Command::Unlock(secret(PASSPHRASE)));
+    assert_eq!(opened(screen).1, raised);
 }

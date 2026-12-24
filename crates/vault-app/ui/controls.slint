@@ -21,6 +21,7 @@ export component Button inherits Rectangle {
 
     height: 48px;
     min-width: label.preferred-width + (root.kind == ButtonKind.quiet ? 0px : 40px);
+    preferred-width: self.min-width;
     border-radius: Theme.radius;
     border-width: root.kind == ButtonKind.outline ? 1px : 0px;
     border-color: Theme.muted;

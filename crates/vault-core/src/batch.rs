@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -91,6 +91,8 @@ struct Item {
 #[derive(Default)]
 struct Slot {
     stored: OnceLock<ObjectId>,
+    /// Encrypted bytes produced by the current try.
+    sent: AtomicU64,
     reported: AtomicBool,
 }
 
@@ -153,6 +155,28 @@ impl Batch {
         self.total
     }
 
+    /// Files that will be stored, unless reading them fails.
+    pub fn file_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Encrypted bytes of all the assets together.
+    pub fn stored_total(&self) -> u64 {
+        (0..self.slots.len()).map(|a| self.stored_len(a)).sum()
+    }
+
+    /// How much of each asset has been sent, from 0 to 1.
+    pub fn sent(&self) -> impl Iterator<Item = f32> {
+        self.slots.iter().enumerate().map(|(asset, slot)| {
+            let sent = slot.sent.load(Ordering::Relaxed);
+            (sent as f64 / self.stored_len(asset) as f64) as f32
+        })
+    }
+
+    fn stored_len(&self, asset: usize) -> u64 {
+        layout::stored_len(self.asset_len(asset)).expect("sized to fit in an asset")
+    }
+
     fn asset_span(&self, asset: usize) -> Range<u64> {
         let start = asset as u64 * self.capacity;
         start..(start + self.capacity).min(self.total)
@@ -184,6 +208,7 @@ impl Batch {
         if asset >= self.slots.len() {
             return Err(Error::BadLength);
         }
+        self.slots[asset].sent.store(0, Ordering::Relaxed);
         let span = self.asset_span(asset);
         let sealer = Sealer::new(master, Kind::Asset, self.asset_len(asset))?;
         Ok(AssetReader {
@@ -295,7 +320,7 @@ impl AssetReader<'_> {
 
     /// Exact number of bytes the chunks will add up to.
     pub fn stored_len(&self) -> u64 {
-        layout::stored_len(self.batch.asset_len(self.asset)).expect("sized to fit in an asset")
+        self.batch.stored_len(self.asset)
     }
 
     /// Replaces `chunk` with the next bytes to send. Returns false when done.
@@ -304,6 +329,15 @@ impl AssetReader<'_> {
     /// A file that cannot be read, or that changed, does not stop the asset:
     /// its bytes become zeros and it is left out of the index.
     pub fn next_chunk(&mut self, chunk: &mut Vec<u8>) -> Result<bool> {
+        let more = self.produce(chunk)?;
+        if more {
+            let sent = &self.batch.slots[self.asset].sent;
+            sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+        Ok(more)
+    }
+
+    fn produce(&mut self, chunk: &mut Vec<u8>) -> Result<bool> {
         if !self.header_sent {
             self.header_sent = true;
             chunk.clear();
