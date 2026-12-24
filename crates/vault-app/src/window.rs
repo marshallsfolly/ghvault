@@ -11,7 +11,12 @@ use std::{
 
 use jiff::{Timestamp, tz::TimeZone};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
-use vault_core::{github::pace::Cancel, layout::MAX_DATA};
+use vault_core::{
+    compact::Waste,
+    github::pace::Cancel,
+    index::{Entry, check_path},
+    layout::MAX_DATA,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -31,15 +36,35 @@ const LIMIT_STEP: u64 = 250 << 30;
 /// Squares drawn when confirming an upload.
 const MAX_PACKS: usize = 10;
 
-/// Choosing something on this computer.
+/// What the user is choosing a file or folder for.
+#[derive(Default)]
+enum Purpose {
+    /// Files on this computer, to add to the vault.
+    #[default]
+    Add,
+    /// A folder on this computer, to save these vault paths in.
+    Save(Vec<String>),
+    /// A folder in the vault, to move these vault paths to.
+    Move(Vec<String>),
+}
+
+/// What the user is being asked to confirm.
+enum Pending {
+    Upload(Plan),
+    Remove(Vec<String>),
+    Compact(Waste),
+}
+
 #[derive(Default)]
 struct Chooser {
     folder: PathBuf,
     places: Vec<(String, PathBuf)>,
     items: Vec<Item>,
     checked: BTreeSet<usize>,
-    /// The vault path to save, or `None` when adding files.
-    saving: Option<String>,
+    purpose: Purpose,
+    /// The folder shown when choosing one in the vault.
+    vault_folder: String,
+    vault_items: Vec<String>,
     /// Which folder was asked for last, to ignore replies that come late.
     request: u32,
 }
@@ -49,11 +74,13 @@ pub struct Ui {
     browser: Browser,
     limit: u64,
     cells: Rc<VecModel<Cell>>,
+    rows: Rc<VecModel<Row>>,
+    waste: Option<Waste>,
     job: Option<Arc<Job>>,
     meter: Meter,
     timer: Timer,
     chooser: Chooser,
-    plan: Option<Plan>,
+    pending: Option<Pending>,
     scanning: Cancel,
     login: Cancel,
     /// The user closed the window during a transfer.
@@ -87,22 +114,40 @@ fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(items.into_iter().collect::<VecModel<T>>())
 }
 
+/// Makes a model hold `items`. Only what changed is drawn again.
+fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Vec<T>) {
+    if items.len() != model.row_count() {
+        return model.set_vec(items);
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&item) {
+            model.set_row_data(i, item);
+        }
+    }
+}
+
 /// Sets up the window. Slow commands go to `send`.
 pub fn attach(window: &MainWindow, send: impl Fn(Command) + 'static) {
     let cells = Rc::new(VecModel::default());
     window
         .global::<Files>()
         .set_cells(ModelRc::from(cells.clone()));
+    let rows = Rc::new(VecModel::default());
+    window
+        .global::<Files>()
+        .set_rows(ModelRc::from(rows.clone()));
     UI.set(Some(Ui {
         send: Box::new(send),
         browser: Browser::default(),
         limit: 0,
         cells,
+        rows,
+        waste: None,
         job: None,
         meter: Meter::default(),
         timer: Timer::default(),
         chooser: Chooser::default(),
-        plan: None,
+        pending: None,
         scanning: Cancel::default(),
         login: Cancel::default(),
         closing: false,
@@ -200,15 +245,66 @@ fn connect_browser(window: &MainWindow) {
     }
 
     let files = window.global::<Files>();
-    files.on_select(on_row(window, |ui, window, row| {
-        ui.browser.select(row);
-        // A transfer that has ended gives way to what the user does next.
-        let transfer = window.global::<Transfer>();
-        if transfer.get_stage() == Stage::Finished {
-            transfer.set_stage(Stage::None);
+    let weak = window.as_weak();
+    files.on_select(move |row, toggle, extend| {
+        if let (Some(window), Ok(row)) = (weak.upgrade(), usize::try_from(row)) {
+            with(|ui| {
+                match (toggle, extend) {
+                    (_, true) => ui.browser.extend(row),
+                    (true, false) => ui.browser.toggle(row),
+                    (false, false) => ui.browser.select(row),
+                }
+                // A transfer that has ended gives way to what the user does next.
+                let transfer = window.global::<Transfer>();
+                if transfer.get_stage() == Stage::Finished {
+                    transfer.set_stage(Stage::None);
+                }
+                ui.show_selection(&window);
+            });
         }
+    });
+    files.on_select_all(on(window, |ui, window| {
+        ui.browser.select_all();
         ui.show_selection(window);
     }));
+    files.on_clear(on(window, |ui, window| {
+        ui.browser.clear();
+        ui.show_selection(window);
+    }));
+    files.on_start_rename(on(window, |ui, window| {
+        let files = window.global::<Files>();
+        if let ([row], Some(cursor)) = (&ui.browser.chosen()[..], ui.browser.cursor()) {
+            let name = row.name();
+            // The dot of a hidden file does not start an extension.
+            let stem = match name.rfind('.') {
+                Some(dot) if dot > 0 && !row.folder => dot,
+                _ => name.len(),
+            };
+            files.set_stem(stem as i32);
+            files.set_renaming(cursor as i32);
+        }
+    }));
+    let weak = window.as_weak();
+    files.on_rename(move |name| {
+        let Some(window) = weak.upgrade() else { return };
+        window.global::<Files>().set_renaming(-1);
+        with(|ui| {
+            let path = match &ui.browser.chosen()[..] {
+                [row] if name != row.name() => row.path.clone(),
+                _ => return,
+            };
+            let name = name.trim().to_owned();
+            ui.work(&window, "Renaming", Command::Rename { path, name });
+        });
+    });
+    files.on_move(on(window, |ui, window| {
+        let paths = ui.browser.chosen_paths();
+        if !paths.is_empty() {
+            ui.choose(window, Purpose::Move(paths));
+        }
+    }));
+    files.on_remove(on(window, |ui, window| ui.ask_to_remove(window)));
+    files.on_compact(on(window, |ui, window| ui.ask_to_compact(window)));
     files.on_open(on_row(window, |ui, window, row| {
         let folder = ui.browser.rows().get(row).filter(|r| r.folder);
         if let Some(path) = folder.map(|r| r.path.clone()) {
@@ -228,11 +324,11 @@ fn connect_browser(window: &MainWindow) {
             ui.show_files(&window);
         });
     });
-    files.on_add(on(window, |ui, window| ui.choose(window, None)));
+    files.on_add(on(window, |ui, window| ui.choose(window, Purpose::Add)));
     files.on_download(on(window, |ui, window| {
-        let path = ui.browser.selection().map(|r| r.path.clone());
-        if path.is_some() {
-            ui.choose(window, path);
+        let paths = ui.browser.chosen_paths();
+        if !paths.is_empty() {
+            ui.choose(window, Purpose::Save(paths));
         }
     }));
     files.on_lock(on(window, |ui, _| {
@@ -255,34 +351,49 @@ fn connect_browser(window: &MainWindow) {
 
     let chooser = window.global::<Local>();
     chooser.on_go(on_row(window, |ui, window, place| {
-        if let Some((_, path)) = ui.chooser.places.get(place) {
+        if let Purpose::Move(_) = ui.chooser.purpose {
+            ui.show_vault_folder(window, "");
+        } else if let Some((_, path)) = ui.chooser.places.get(place) {
             let path = path.clone();
             ui.visit(window, path);
         }
     }));
     chooser.on_open(on_row(window, |ui, window, row| {
-        if let Some(item) = ui.chooser.items.get(row) {
+        if let Purpose::Move(_) = ui.chooser.purpose {
+            if let Some(folder) = ui.chooser.vault_items.get(row).cloned() {
+                ui.show_vault_folder(window, &folder);
+            }
+        } else if let Some(item) = ui.chooser.items.get(row) {
             let path = item.path.clone();
             ui.visit(window, path);
         }
     }));
     chooser.on_toggle(on_row(window, |ui, window, row| ui.toggle(window, row)));
     chooser.on_up(on(window, |ui, window| {
-        if let Some(parent) = ui.chooser.folder.parent() {
+        if let Purpose::Move(_) = ui.chooser.purpose {
+            let parent = browse::parent(&ui.chooser.vault_folder).to_owned();
+            ui.show_vault_folder(window, &parent);
+        } else if let Some(parent) = ui.chooser.folder.parent() {
             let parent = parent.to_owned();
             ui.visit(window, parent);
         }
     }));
+    let weak = window.as_weak();
+    chooser.on_create(move |name| {
+        if let Some(window) = weak.upgrade() {
+            with(|ui| ui.create_folder(&window, name.trim()));
+        }
+    });
     chooser.on_cancel(on(window, |_, window| {
         window.global::<App>().set_page(Page::Open);
     }));
     chooser.on_confirm(on(window, Ui::chosen));
 
     let confirm = window.global::<Confirm>();
-    confirm.on_start(on(window, Ui::start_upload));
+    confirm.on_start(on(window, Ui::confirmed));
     confirm.on_cancel(on(window, |ui, window| {
         ui.scanning.cancel();
-        ui.plan = None;
+        ui.pending = None;
         window.global::<App>().set_page(Page::Open);
     }));
 }
@@ -292,6 +403,7 @@ impl Ui {
     pub fn show(&mut self, window: &MainWindow, view: View) {
         let app = window.global::<App>();
         app.set_problem(view.problem.unwrap_or_default().into());
+        window.global::<Files>().set_working("".into());
         // Secrets stay on screen only as long as they are needed.
         app.set_recovery_key("".into());
         if !matches!(view.screen, Screen::Open { .. }) {
@@ -335,15 +447,21 @@ impl Ui {
                 index,
                 limit,
                 report,
+                reveal,
+                waste,
             } => {
                 window
                     .global::<Files>()
                     .set_vault(browse::name(&repo).into());
                 app.set_repo(repo.into());
                 self.limit = limit;
+                self.waste = waste;
                 self.browser.set_index(index);
                 if let Some(report) = report {
                     self.finished(window, report);
+                }
+                if reveal.iter().any(|p| self.browser.index().is_used(p)) {
+                    self.browser.reveal(&reveal);
                 }
                 self.show_files(window);
                 Page::Open
@@ -355,7 +473,8 @@ impl Ui {
     /// Drops what was on screen from a vault that is no longer open.
     fn forget(&mut self, window: &MainWindow) {
         self.browser = Browser::default();
-        self.plan = None;
+        self.pending = None;
+        self.waste = None;
         self.job = None;
         self.timer.stop();
         window.global::<Transfer>().set_stage(Stage::None);
@@ -365,22 +484,18 @@ impl Ui {
         }
     }
 
+    /// Hands over a command that only takes a moment.
+    fn work(&self, window: &MainWindow, what: &str, command: Command) {
+        window.global::<Files>().set_working(what.into());
+        window.global::<App>().set_page(Page::Open);
+        (self.send)(command);
+    }
+
     fn show_files(&self, window: &MainWindow) {
         let files = window.global::<Files>();
         let browser = &self.browser;
-        let searching = !browser.query().is_empty();
-        files.set_rows(model(browser.rows().iter().map(|r| {
-            let place = r.path.rsplit_once('/').map_or("", |(place, _)| place);
-            Row {
-                name: r.name().into(),
-                place: if searching { place.into() } else { "".into() },
-                size: size(r.size).into(),
-                date: date(r.added).into(),
-                folder: r.folder,
-                checked: false,
-            }
-        })));
-        if !searching {
+        files.set_renaming(-1);
+        if browser.query().is_empty() {
             files.set_query("".into());
         }
         files.set_can_go_up(!browser.folder().is_empty());
@@ -392,23 +507,60 @@ impl Ui {
         let stored = browser.stored();
         files.set_usage(format!("{} of {} limit", size(stored), size(self.limit)).into());
         files.set_used(stored as f32 / self.limit.max(1) as f32);
+        files.set_waste(match self.waste {
+            None => "".into(),
+            Some(w) if w.frees > 0 => format!("Compacting would free {}.", size(w.frees)).into(),
+            Some(w) => format!(
+                "{} could be merged into {}.",
+                count(w.assets, "small asset"),
+                w.into
+            )
+            .into(),
+        });
         self.show_selection(window);
     }
 
     fn show_selection(&self, window: &MainWindow) {
         let files = window.global::<Files>();
         let browser = &self.browser;
-        files.set_selected(browser.selected().map_or(-1, |row| row as i32));
-        if let Some(row) = browser.selection() {
-            let assets = count(browser.assets_of(&row.path).len(), "asset");
-            let inside = match row.folder {
-                true => format!("{}, ", count(row.files, "file")),
-                false => String::new(),
+        let searching = !browser.query().is_empty();
+        let rows = browser.rows().iter().enumerate().map(|(i, r)| {
+            let place = match r.unfinished {
+                Some(whole) => format!("Unfinished, {} of {} stored", size(r.size), size(whole)),
+                None if searching => browse::parent(&r.path).to_owned(),
+                None => String::new(),
             };
-            files.set_chosen_name(row.name().into());
-            files.set_chosen_info(format!("{inside}{} across {assets}", size(row.size)).into());
-            files.set_chosen_folder(row.folder);
-        }
+            Row {
+                name: r.name().into(),
+                place: place.into(),
+                size: size(r.size).into(),
+                date: date(r.added).into(),
+                folder: r.folder,
+                checked: browser.is_selected(i),
+            }
+        });
+        update(&self.rows, rows.collect());
+        files.set_cursor(browser.cursor().map_or(-1, |row| row as i32));
+
+        let chosen = browser.chosen();
+        files.set_chosen(chosen.len() as i32);
+        files.set_chosen_folder(matches!(chosen[..], [row] if row.folder));
+        files.set_can_download(chosen.iter().any(|r| r.unfinished.is_none()));
+        files.set_chosen_name(name_of(&chosen).into());
+        let bytes = size(chosen.iter().map(|r| r.size).sum());
+        let assets = count(browser.chosen_assets().len(), "asset");
+        files.set_chosen_info(match chosen[..] {
+            [row] if row.unfinished.is_some() => {
+                "This upload is unfinished. Add the same file again to carry on, or delete it to \
+                 free the space."
+                    .into()
+            }
+            [row] if !row.folder => format!("{bytes} across {assets}").into(),
+            _ => {
+                let files = count(chosen.iter().map(|r| r.files).sum(), "file");
+                format!("{files}, {bytes} across {assets}").into()
+            }
+        });
         self.show_map(window);
     }
 
@@ -424,49 +576,121 @@ impl Ui {
                 lit: c.lit,
             })
             .collect();
-        // Only cells that changed are drawn again.
-        if cells.len() == self.cells.row_count() {
-            for (i, cell) in cells.into_iter().enumerate() {
-                if self.cells.row_data(i).as_ref() != Some(&cell) {
-                    self.cells.set_row_data(i, cell);
-                }
-            }
-        } else {
-            self.cells.set_vec(cells);
-        }
+        update(&self.cells, cells);
         let files = window.global::<Files>();
         let most = map.assets_per_cell * 2;
         files.set_map_scale(format!("1 cell is up to {most} GiB").into());
-        let label = match self.browser.selection() {
-            Some(row) => format!(
-                "{} is in {}",
-                row.name(),
-                count(self.browser.assets_of(&row.path).len(), "asset")
-            ),
-            None => format!(
+        let chosen = self.browser.chosen();
+        let label = match chosen.len() {
+            0 => format!(
                 "{} in this vault",
                 count(self.browser.index().assets().count(), "asset")
+            ),
+            _ => format!(
+                "{} in {}",
+                name_of(&chosen),
+                count(self.browser.chosen_assets().len(), "asset")
             ),
         };
         files.set_map_label(label.into());
     }
 
-    /// Opens the chooser, to save `saving` or else to add files.
-    fn choose(&mut self, window: &MainWindow, saving: Option<String>) {
-        let folder = match &saving {
-            Some(_) => dirs::download_dir().filter(|d| d.is_dir()),
-            None => None,
+    /// Opens the chooser.
+    fn choose(&mut self, window: &MainWindow, purpose: Purpose) {
+        let downloads = match purpose {
+            Purpose::Save(_) => dirs::download_dir().filter(|d| d.is_dir()),
+            _ => None,
         };
-        self.chooser.saving = saving;
+        self.chooser.purpose = purpose;
+        if let Purpose::Move(_) = self.chooser.purpose {
+            let folder = self.browser.folder().to_owned();
+            return self.show_vault_folder(window, &folder);
+        }
         self.chooser.places = local::places();
-        let folder = folder.or_else(dirs::home_dir).unwrap_or_default();
+        let folder = downloads.or_else(dirs::home_dir).unwrap_or_default();
         self.visit(window, folder);
+    }
+
+    /// Shows the folders in a vault folder, to choose where to move things.
+    pub fn show_vault_folder(&mut self, window: &MainWindow, folder: &str) {
+        let Purpose::Move(moving) = &self.chooser.purpose else {
+            return;
+        };
+        let page = window.global::<Local>();
+        let vault = window.global::<Files>().get_vault();
+        let folders = self.browser.folders_in(folder, moving);
+        page.set_rows(model(
+            folders.iter().map(|path| folder_row(browse::name(path))),
+        ));
+        page.set_places(model([Place {
+            name: vault.clone(),
+            current: folder.is_empty(),
+        }]));
+        page.set_message(match folders.is_empty() {
+            true => "There are no folders in here.".into(),
+            false => "".into(),
+        });
+        page.set_heading("Move to".into());
+        page.set_saving(true);
+        page.set_naming(false);
+        page.set_title(match folder {
+            "" => vault,
+            _ => browse::name(folder).into(),
+        });
+        page.set_path(folder.into());
+        page.set_can_go_up(!folder.is_empty());
+        let stays = moving.iter().all(|path| browse::parent(path) == folder);
+        page.set_can_confirm(!stays);
+        page.set_action("Move here".into());
+        let what = match &moving[..] {
+            [one] => browse::name(one).to_owned(),
+            many => count(many.len(), "item"),
+        };
+        page.set_hint(match stays {
+            true => format!("Choose where to move {what}.").into(),
+            false => format!("Move {what} here.").into(),
+        });
+        self.chooser.vault_folder = folder.to_owned();
+        self.chooser.vault_items = folders;
+        window.global::<App>().set_page(Page::Local);
+    }
+
+    fn create_folder(&mut self, window: &MainWindow, name: &str) {
+        let page = window.global::<Local>();
+        if name.contains(['/', '\\']) || check_path(name).is_err() {
+            page.set_hint("That name can't be used.".into());
+            return;
+        }
+        if let Purpose::Move(_) = self.chooser.purpose {
+            let folder = match self.chooser.vault_folder.as_str() {
+                "" => name.to_owned(),
+                parent => format!("{parent}/{name}"),
+            };
+            if self
+                .browser
+                .index()
+                .get(&folder)
+                .is_some_and(|e| *e != Entry::Folder)
+            {
+                page.set_hint("There is already a file with that name.".into());
+                return;
+            }
+            // It is saved along with the move, so there is nothing to undo.
+            return self.show_vault_folder(window, &folder);
+        }
+        let folder = self.chooser.folder.join(name);
+        match std::fs::create_dir(&folder) {
+            Err(e) if !folder.is_dir() => {
+                page.set_hint(format!("The folder could not be made: {e}").into());
+            }
+            _ => self.visit(window, folder),
+        }
     }
 
     fn visit(&mut self, window: &MainWindow, folder: PathBuf) {
         self.chooser.request += 1;
         let request = self.chooser.request;
-        let with_files = self.chooser.saving.is_none();
+        let with_files = matches!(self.chooser.purpose, Purpose::Add);
         let path = folder.clone();
         in_background(
             window,
@@ -487,7 +711,9 @@ impl Ui {
         items: std::io::Result<Vec<Item>>,
     ) {
         let page = window.global::<Local>();
-        let saving = self.chooser.saving.is_some();
+        let saving = !matches!(self.chooser.purpose, Purpose::Add);
+        page.set_heading("This computer".into());
+        page.set_naming(false);
         self.chooser.folder = folder.to_owned();
         self.chooser.checked.clear();
         let message = match &items {
@@ -526,9 +752,13 @@ impl Ui {
 
     fn show_choice(&self, window: &MainWindow) {
         let page = window.global::<Local>();
-        if let Some(path) = &self.chooser.saving {
+        if let Purpose::Save(paths) = &self.chooser.purpose {
             page.set_action("Save here".into());
-            page.set_hint(format!("Choose where to save {}.", browse::name(path)).into());
+            let what = match &paths[..] {
+                [one] => browse::name(one).to_owned(),
+                many => count(many.len(), "item"),
+            };
+            page.set_hint(format!("Choose where to save {what}.").into());
             return;
         }
         let chosen = self.chooser.checked.len();
@@ -557,11 +787,16 @@ impl Ui {
     }
 
     fn chosen(&mut self, window: &MainWindow) {
-        if let Some(path) = self.chooser.saving.take() {
-            let bytes = self.browser.selection().map_or(0, |r| r.size);
-            let job = Arc::new(Job::download(browse::name(&path), bytes));
+        let purpose = std::mem::take(&mut self.chooser.purpose);
+        if let Purpose::Move(paths) = purpose {
+            let folder = std::mem::take(&mut self.chooser.vault_folder);
+            return self.work(window, "Moving", Command::MoveInto { paths, folder });
+        }
+        if let Purpose::Save(paths) = purpose {
+            let bytes = local::bytes_to_download(self.browser.index(), &paths);
+            let job = Arc::new(Job::download(&name_of(&self.browser.chosen()), bytes));
             (self.send)(Command::Download {
-                path,
+                paths,
                 to: self.chooser.folder.clone(),
                 job: job.clone(),
             });
@@ -580,6 +815,7 @@ impl Ui {
 
         let page = window.global::<Confirm>();
         page.set_scanning(true);
+        page.set_danger(false);
         page.set_title("Looking through your files".into());
         page.set_info("This can take a while for large folders.".into());
         page.set_note("".into());
@@ -609,6 +845,7 @@ impl Ui {
     pub fn show_plan(&mut self, window: &MainWindow, plan: Plan) {
         let page = window.global::<Confirm>();
         page.set_scanning(false);
+        page.set_danger(false);
         let (files, assets) = (plan.batch.file_count(), plan.batch.asset_count());
         let mut notes = Vec::new();
         if plan.already > 0 {
@@ -616,6 +853,12 @@ impl Ui {
                 1 => "1 file is already in the vault and will be left out.".to_owned(),
                 n => format!("{n} files are already in the vault and will be left out."),
             });
+        }
+        if plan.resumed > 0 {
+            let files = count(plan.resumed, "unfinished file");
+            notes.push(format!(
+                "{files} will carry on from where the upload stopped."
+            ));
         }
         notes.push(describe(&plan.skipped));
         if plan.is_empty() {
@@ -658,17 +901,100 @@ impl Ui {
         };
         let shown = assets.saturating_sub(MAX_PACKS)..assets;
         page.set_packs(model(shown.map(fill)));
-        self.plan = Some(plan);
+        self.pending = Some(Pending::Upload(plan));
         window.global::<App>().set_page(Page::Confirm);
     }
 
-    fn start_upload(&mut self, window: &MainWindow) {
-        let Some(plan) = self.plan.take() else { return };
-        if let Some(limit) = self.limit_for(&plan) {
-            (self.send)(Command::SetLimit(limit));
+    /// Fills in the page that asks whether to go ahead.
+    fn ask(&mut self, window: &MainWindow, question: &Question, pending: Pending) {
+        let page = window.global::<Confirm>();
+        page.set_scanning(false);
+        page.set_danger(matches!(pending, Pending::Remove(_)));
+        page.set_packs(model([]));
+        page.set_warning("".into());
+        page.set_title(question.title.as_str().into());
+        page.set_info(question.info.as_str().into());
+        page.set_note(question.note.as_str().into());
+        page.set_action(question.action.into());
+        self.pending = Some(pending);
+        window.global::<App>().set_page(Page::Confirm);
+    }
+
+    pub fn ask_to_remove(&mut self, window: &MainWindow) {
+        let chosen = self.browser.chosen();
+        if chosen.is_empty() {
+            return;
         }
-        let job = Arc::new(Job::upload(&plan.name, &plan.batch));
-        (self.send)(Command::Upload(plan, job.clone()));
+        let files = chosen.iter().map(|r| r.files).sum();
+        let bytes = size(chosen.iter().map(|r| r.size).sum());
+        let note = match self.browser.freed_by_removing() {
+            (_, 0) => String::new(),
+            (now, later) => format!(
+                "{} on GitHub is freed now. The other {} shares assets with files you are \
+                 keeping, and compacting the vault frees it.",
+                size(now),
+                size(later)
+            ),
+        };
+        let question = Question {
+            title: format!("Delete {}?", name_of(&chosen)),
+            info: format!("{}, {bytes}. This can't be undone.", count(files, "file")),
+            note,
+            action: "Delete",
+        };
+        let paths = self.browser.chosen_paths();
+        self.ask(window, &question, Pending::Remove(paths));
+    }
+
+    pub fn ask_to_compact(&mut self, window: &MainWindow) {
+        let Some(waste) = self.waste else { return };
+        let assets = count(waste.assets, "asset");
+        let info = match waste.into {
+            0 => format!("{assets} with nothing in use will be deleted."),
+            n => format!("{assets} will be packed into {n}."),
+        };
+        let frees = match waste.frees {
+            0 => String::new(),
+            bytes => format!(" This frees {}.", size(bytes)),
+        };
+        let question = Question {
+            title: "Compact vault?".into(),
+            info: info + &frees,
+            note: match waste.moves {
+                0 => "Nothing has to be downloaded.".into(),
+                bytes => format!(
+                    "This downloads {0} and uploads it again. Nothing is deleted until its \
+                     contents are safely stored in a new asset.",
+                    size(bytes)
+                ),
+            },
+            action: "Compact",
+        };
+        self.ask(window, &question, Pending::Compact(waste));
+    }
+
+    fn confirmed(&mut self, window: &MainWindow) {
+        let job = match self.pending.take() {
+            None => return,
+            Some(Pending::Remove(paths)) => {
+                self.browser.clear();
+                self.show_selection(window);
+                return self.work(window, "Deleting", Command::Remove(paths));
+            }
+            Some(Pending::Compact(waste)) => {
+                let job = Arc::new(Job::compact(waste.moves));
+                (self.send)(Command::Compact(job.clone()));
+                job
+            }
+            Some(Pending::Upload(plan)) => {
+                if let Some(limit) = self.limit_for(&plan) {
+                    (self.send)(Command::SetLimit(limit));
+                }
+                let job = Arc::new(Job::upload(&plan.name, &plan.batch));
+                (self.send)(Command::Upload(plan, job.clone()));
+                job
+            }
+        };
         window.global::<App>().set_page(Page::Open);
         self.start(window, job);
     }
@@ -676,17 +1002,8 @@ impl Ui {
     /// Shows a transfer that has been handed over.
     pub fn start(&mut self, window: &MainWindow, job: Arc<Job>) {
         let transfer = window.global::<Transfer>();
-        let doing = match job.is_upload() {
-            true => "Uploading",
-            false => "Downloading",
-        };
-        transfer.set_title(format!("{doing} {}", job.name).into());
-        transfer.set_note(match job.is_upload() {
-            true => "If the connection drops, finished assets are kept and only the current \
-                     ones restart."
-                .into(),
-            false => "".into(),
-        });
+        transfer.set_title(job.title().into());
+        transfer.set_note(job.note().into());
         transfer.set_stopping(false);
         transfer.set_stage(Stage::Running);
         self.job = Some(job);
@@ -718,7 +1035,7 @@ impl Ui {
         };
         let moved = (job.size as f64 * done) as u64;
         transfer.set_info(format!("{} of {}\n{pace}", size(moved), size(job.size)).into());
-        if job.is_upload() {
+        if job.arriving().is_some() {
             self.show_map(window);
         }
     }
@@ -735,9 +1052,30 @@ impl Ui {
         transfer.set_title(report.title.into());
         transfer.set_info(report.note.into());
         transfer.set_note(describe(&report.failures).into());
-        if let Some(path) = report.reveal.filter(|p| self.browser.index().is_used(p)) {
-            self.browser.reveal(&path);
-        }
+    }
+}
+
+/// What to ask before doing something.
+struct Question {
+    title: String,
+    info: String,
+    note: String,
+    action: &'static str,
+}
+
+/// The selection in a few words.
+fn name_of(rows: &[&browse::Row]) -> String {
+    match rows {
+        [one] => one.name().to_owned(),
+        many => count(many.len(), "item"),
+    }
+}
+
+fn folder_row(name: &str) -> Row {
+    Row {
+        name: name.into(),
+        folder: true,
+        ..Row::default()
     }
 }
 

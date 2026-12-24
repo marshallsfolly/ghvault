@@ -11,7 +11,7 @@ use common::Rng;
 use github::{Asset, Fault, GitHub, Keychain, Release};
 use vault_core::{
     Error,
-    batch::{Batch, ReadSeek, Source, Stamp},
+    batch::{Batch, Queued, ReadSeek, Source, Stamp},
     download::Wanted,
     github::pace::{Cancel, Clock},
     index::{Change, Entry, File},
@@ -380,7 +380,250 @@ fn cancelling_keeps_what_was_finished() {
     });
     assert_eq!(result.stopped, Some(Error::Cancelled));
     assert_eq!(contents(&vault, "early"), b"hi");
-    assert_eq!(vault.index().get("late"), None);
+    let Some(Entry::Partial(late)) = vault.index().get("late") else {
+        panic!("{:?}", vault.index().get("late"));
+    };
+    let stored = late.stored();
+    assert!(stored > 0);
+
+    // Adding it again sends only the rest, even from another computer.
+    let mut other = open(&github, &computer("cancel-2")).unwrap();
+    let source: Box<dyn Source> = Box::new(Memory(Arc::new(data.clone())));
+    let queued = Queued {
+        path: "late".into(),
+        source,
+        have: Some(late.clone()),
+    };
+    let rest = Batch::resuming(vec![queued], 1);
+    assert_eq!(rest.total(), data.len() as u64 - stored);
+    let options = UploadOptions {
+        at_once: 2,
+        now: 6,
+        cancel: Cancel::default(),
+    };
+    let result = other.upload(&rest, options, &Progress::default());
+    assert_eq!(result.stopped, None);
+    assert_eq!(paths(&other), ["early", "late"]);
+    assert!(contents(&other, "late") == data);
+}
+
+#[test]
+fn an_upload_never_replaces_a_file_someone_else_added() {
+    let github = GitHub::start();
+    let mut a = create(&github, "taken-a");
+    let mut b = open(&github, &computer("taken-b")).unwrap();
+    let files = batch(&[("same", b"from b")]);
+    upload(&mut a, &[("same", b"from a")]);
+    // B learns of it after planning its own upload.
+    b.refresh().unwrap();
+    let options = UploadOptions {
+        at_once: 1,
+        now: 5,
+        cancel: Cancel::default(),
+    };
+    assert_eq!(
+        b.upload(&files, options, &Progress::default()).stopped,
+        None
+    );
+    assert_eq!(contents(&b, "same"), b"from a");
+    assert_eq!(contents(&b, "same (2)"), b"from b");
+}
+
+fn on_github(github: &GitHub) -> usize {
+    github.state().data_assets().count()
+}
+
+fn strings(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+
+#[test]
+fn removing_frees_assets_that_nothing_else_uses() {
+    let github = GitHub::start();
+    let mut vault = create(&github, "remove");
+    let big = Rng(4).bytes(2 * MIB + 50);
+    upload(
+        &mut vault,
+        &[("dir/big", &big), ("small", b"s"), ("empty", b"")],
+    );
+    assert_eq!(on_github(&github), 3);
+
+    vault.remove(&strings(&["dir/big"])).unwrap();
+    // The last asset is shared, and the folder is kept.
+    assert_eq!(on_github(&github), 1);
+    assert_eq!(paths(&vault), ["dir", "empty", "small"]);
+    assert_eq!(contents(&vault, "small"), b"s");
+
+    upload(&mut vault, &[("dir/x/1", b"1"), ("dir/x/2", b"2")]);
+    vault.remove(&strings(&["dir", "small"])).unwrap();
+    assert_eq!(paths(&vault), ["empty"]);
+    assert_eq!(on_github(&github), 0);
+    let fresh = open(&github, &computer("remove-2")).unwrap();
+    assert_eq!(paths(&fresh), ["empty"]);
+
+    // Nothing is deleted from GitHub unless the index was saved first.
+    upload(&mut vault, &[("kept", b"k")]);
+    github.fail("POST /graphql", Fault::Reply(403, vec![], "no"));
+    assert!(vault.remove(&strings(&["kept"])).is_err());
+    assert_eq!(contents(&vault, "kept"), b"k");
+}
+
+#[test]
+fn moving_and_renaming_change_only_the_index() {
+    let github = GitHub::start();
+    let mut vault = create(&github, "move");
+    upload(&mut vault, &[("a/x", b"ax"), ("b/x", b"bx"), ("y", b"y")]);
+    let uploads = github.state().count("POST /uploads");
+
+    let moved = vault.move_into(&strings(&["a/x", "y"]), "b").unwrap();
+    assert_eq!(moved, ["b/x (2)", "b/y"]);
+    assert_eq!(paths(&vault), ["a", "b/x", "b/x (2)", "b/y"]);
+    assert_eq!(contents(&vault, "b/x (2)"), b"ax");
+    assert_eq!(
+        vault.move_into(&strings(&["b"]), "new/deep").unwrap(),
+        ["new/deep/b"]
+    );
+    assert_eq!(contents(&vault, "new/deep/b/y"), b"y");
+    assert!(vault.move_into(&strings(&["new"]), "new/deep").is_err());
+
+    assert_eq!(vault.rename("new/deep/b/y", "z").unwrap(), "new/deep/b/z");
+    assert_eq!(vault.rename("new/deep/b/z", "x"), Err(Error::Conflict));
+    for bad in ["", "..", "a/b"] {
+        assert_eq!(vault.rename("a", bad), Err(Error::BadPath), "{bad}");
+    }
+    let data_uploads = |github: &GitHub| {
+        let state = github.state();
+        state.count("POST /uploads") - state.release("index").assets.len()
+    };
+    // Only spare copies of the index were uploaded.
+    assert_eq!(on_github(&github), 1);
+    assert!(data_uploads(&github) <= uploads);
+}
+
+fn compact(vault: &mut Vault, cancel: Cancel) -> TransferResult {
+    let options = UploadOptions {
+        at_once: 2,
+        now: 9,
+        cancel,
+    };
+    vault.compact(&options, &Progress::default())
+}
+
+#[test]
+fn compacting_merges_what_is_left_and_loses_nothing() {
+    let github = GitHub::start();
+    let mut vault = create(&github, "compact");
+    let mut rng = Rng(5);
+    let files: Vec<(String, Vec<u8>)> = (0..12)
+        .map(|n| (format!("f{n:02}"), rng.bytes(300_000 + n * 1000)))
+        .collect();
+    let all: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (p.as_str(), &d[..])).collect();
+    for group in all.chunks(4) {
+        upload(&mut vault, group);
+    }
+    let before = on_github(&github);
+    let gone: Vec<String> = files.iter().step_by(3).map(|(p, _)| p.clone()).collect();
+    vault.remove(&gone).unwrap();
+    let check = |vault: &Vault| {
+        for (path, data) in files.iter().filter(|(p, _)| !gone.contains(p)) {
+            assert!(contents(vault, path) == *data, "{path}");
+        }
+    };
+
+    let waste = vault.waste().unwrap();
+    assert!(waste.frees > 1_000_000, "{waste:?}");
+    assert_eq!(waste.into, 1);
+
+    // Connections break both ways, and it still works.
+    github.fail("/cdn/", Fault::Cut);
+    github.fail("/cdn/", Fault::Drop);
+    github.fail("POST /uploads", Fault::Drop);
+    let mut other = open(&github, &computer("compact-2")).unwrap();
+    other.rename("f01", "renamed").unwrap();
+    other.rename("renamed", "f01").unwrap();
+    let result = compact(&mut vault, Cancel::default());
+    assert_eq!(result.stopped, None);
+    assert!(result.failures.is_empty(), "{:?}", result.failures);
+    assert!(github.state().faults.is_empty());
+    check(&vault);
+    assert!(before > 1);
+    assert_eq!(on_github(&github), 1);
+    assert_eq!(vault.waste(), None);
+    check(&open(&github, &computer("compact-3")).unwrap());
+    other.refresh().unwrap();
+    check(&other);
+}
+
+#[test]
+fn an_interrupted_compaction_keeps_every_file() {
+    let github = GitHub::start();
+    let mut vault = create(&github, "compact-stop");
+    let data = Rng(6).bytes(500_000);
+    upload(&mut vault, &[("keep", &data), ("drop", &data)]);
+    vault.remove(&strings(&["drop"])).unwrap();
+    let old = vault.index().assets().next().unwrap().0;
+
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert_eq!(compact(&mut vault, cancel).stopped, Some(Error::Cancelled));
+    github.fail("POST /graphql", Fault::Reply(403, vec![], "no"));
+    assert!(compact(&mut vault, Cancel::default()).stopped.is_some());
+    assert!(contents(&vault, "keep") == data);
+    assert_eq!(on_github(&github), 2, "the copy is not in the index");
+
+    // A damaged asset is reported and kept.
+    let damage = |github: &GitHub| {
+        for release in &mut github.state().releases {
+            for asset in release
+                .assets
+                .iter_mut()
+                .filter(|a| a.name == old.to_string())
+            {
+                asset.bytes[100] ^= 1;
+            }
+        }
+    };
+    damage(&github);
+    let result = compact(&mut vault, Cancel::default());
+    assert_eq!(result.stopped, None);
+    assert_eq!(result.failures.len(), 1);
+    assert!(vault.index().asset(old).is_some());
+    damage(&github);
+
+    // The copy left over is cleared away, but only once it is a day old.
+    let left = on_github(&github);
+    assert_eq!(compact(&mut vault, Cancel::default()).stopped, None);
+    assert!(contents(&vault, "keep") == data);
+    assert!(on_github(&github) > 1 && on_github(&github) <= left);
+    github
+        .clock
+        .sleep(std::time::Duration::from_secs(25 * 3600));
+    upload(&mut vault, &[("new", b"n")]);
+    assert_eq!(compact(&mut vault, Cancel::default()).stopped, None);
+    assert_eq!(on_github(&github), 1);
+    assert!(contents(&vault, "keep") == data);
+    assert_eq!(contents(&vault, "new"), b"n");
+}
+
+#[test]
+fn an_upload_paused_for_days_is_not_recorded_if_it_was_cleared_away() {
+    let github = GitHub::start();
+    let mut vault = create(&github, "paused");
+    github.fail("POST /graphql", Fault::Reply(403, vec![], "no"));
+    assert!(upload_with(&mut vault, &[("a", b"1")], 1).stopped.is_some());
+
+    github
+        .clock
+        .sleep(std::time::Duration::from_secs(48 * 3600));
+    let mut other = open(&github, &computer("paused-2")).unwrap();
+    upload(&mut other, &[("b", b"2")]);
+    assert_eq!(compact(&mut other, Cancel::default()).stopped, None);
+    assert_eq!(on_github(&github), 1);
+
+    assert!(vault.save_unsaved().is_err());
+    assert!(vault.index().get("a").is_none());
+    upload(&mut vault, &[("a", b"1")]);
+    assert_eq!(contents(&vault, "a"), b"1");
 }
 
 #[test]
@@ -524,6 +767,7 @@ fn a_full_release_is_followed_by_a_new_one() {
         id: 100_000 + n,
         name: format!("{n:032x}"),
         bytes: vec![],
+        created: 0,
     });
     github.state().releases.push(Release {
         id: 99_999,

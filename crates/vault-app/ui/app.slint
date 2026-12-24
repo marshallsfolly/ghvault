@@ -81,7 +81,19 @@ export global Files {
     in property <bool> empty;
     in-out property <string> query;
     in property <[Row]> rows;
-    in property <int> selected: -1;
+    // The row the keyboard is at. Selected rows are the checked ones.
+    in property <int> cursor: -1;
+    // How many rows are selected.
+    in property <int> chosen;
+    // The row whose name is being changed.
+    in-out property <int> renaming: -1;
+    // Bytes of the name before its extension.
+    in property <int> stem;
+    // What is happening to the vault, such as "Deleting".
+    in-out property <string> working;
+    // What compacting would achieve, if anything.
+    in property <string> waste;
+    in property <bool> can-download;
     in property <string> chosen-name;
     in property <string> chosen-info;
     in property <bool> chosen-folder;
@@ -91,7 +103,14 @@ export global Files {
     in property <string> usage;
     in property <float> used;
 
-    callback select(row: int);
+    callback select(row: int, toggle: bool, extend: bool);
+    callback select-all();
+    callback clear();
+    callback start-rename();
+    callback rename(name: string);
+    callback move();
+    callback remove();
+    callback compact();
     callback open(row: int);
     callback up();
     callback search(text: string);
@@ -113,9 +132,13 @@ export global Transfer {
     callback dismiss();
 }
 
-// Choosing files, or a folder to save in.
+// Choosing files, or a folder on this computer or in the vault.
 export global Local {
+    in property <string> heading;
+    // Only a folder can be chosen.
     in property <bool> saving;
+    // A new folder is being named.
+    in-out property <bool> naming;
     in property <string> title;
     in property <string> path;
     in property <bool> can-go-up;
@@ -130,13 +153,15 @@ export global Local {
     callback go(place: int);
     callback open(row: int);
     callback toggle(row: int);
+    callback create(name: string);
     callback up();
     callback cancel();
     callback confirm();
 }
 
-// What adding the chosen files will do.
+// What is about to happen.
 export global Confirm {
+    in property <bool> danger;
     in property <bool> scanning;
     in property <string> title;
     in property <string> info;

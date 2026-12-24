@@ -13,6 +13,12 @@ use vault_core::{
     vault::Progress,
 };
 
+enum Kind {
+    Upload(Arc<Batch>),
+    Download,
+    Compact,
+}
+
 pub struct Job {
     /// What is being moved.
     pub name: String,
@@ -22,8 +28,7 @@ pub struct Job {
     total: u64,
     /// Bytes of the user's files.
     pub size: u64,
-    /// Only for an upload.
-    batch: Option<Arc<Batch>>,
+    kind: Kind,
 }
 
 impl Job {
@@ -34,7 +39,7 @@ impl Job {
             progress: Progress::default(),
             total: batch.stored_total(),
             size: batch.total(),
-            batch: Some(batch.clone()),
+            kind: Kind::Upload(batch.clone()),
         }
     }
 
@@ -45,12 +50,35 @@ impl Job {
             progress: Progress::default(),
             total: size,
             size,
-            batch: None,
+            kind: Kind::Download,
         }
     }
 
-    pub fn is_upload(&self) -> bool {
-        self.batch.is_some()
+    /// `size` is how much has to be moved.
+    pub fn compact(size: u64) -> Self {
+        Self {
+            kind: Kind::Compact,
+            ..Self::download("", size)
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self.kind {
+            Kind::Upload(_) => format!("Uploading {}", self.name),
+            Kind::Download => format!("Downloading {}", self.name),
+            Kind::Compact => "Compacting your vault".into(),
+        }
+    }
+
+    /// What happens if it is interrupted.
+    pub fn note(&self) -> &'static str {
+        match self.kind {
+            Kind::Upload(_) => {
+                "If this stops, finished assets are kept. Add the same files again to carry on."
+            }
+            Kind::Download => "",
+            Kind::Compact => "Old assets are deleted only after their contents are stored again.",
+        }
     }
 
     pub fn left(&self) -> u64 {
@@ -67,7 +95,10 @@ impl Job {
 
     /// How much of each new asset has been sent.
     pub fn arriving(&self) -> Option<Vec<f32>> {
-        Some(self.batch.as_ref()?.sent().collect())
+        match &self.kind {
+            Kind::Upload(batch) => Some(batch.sent().collect()),
+            _ => None,
+        }
     }
 }
 
@@ -77,8 +108,6 @@ pub struct Report {
     pub title: String,
     pub note: String,
     pub failures: Vec<Failure>,
-    /// Something new in the vault to show.
-    pub reveal: Option<String>,
 }
 
 /// Works out the speed over the last few seconds.

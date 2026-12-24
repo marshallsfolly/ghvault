@@ -105,6 +105,11 @@ impl Client {
         }
     }
 
+    /// Milliseconds since 1970.
+    pub(crate) fn now(&self) -> u64 {
+        self.pacer.now()
+    }
+
     pub(crate) fn backoff(&self, attempt: u32) -> Result<()> {
         let wait = Duration::from_secs(1 << attempt.min(6));
         self.pacer.sleep(wait, &self.cancel)

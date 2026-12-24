@@ -18,8 +18,9 @@ use vault_app::{
     transfer::{Job, Report},
 };
 use vault_core::{
+    batch::{Batch, DiskFile, Source},
     github::{INSTALL_URL, pace::Cancel},
-    index::Index,
+    index::{Entry, Index},
     login::LoginFile,
 };
 
@@ -347,7 +348,7 @@ impl Computer {
     fn download(&mut self, path: &str, to: &Path, size: u64) -> Report {
         let job = Arc::new(Job::download(path, size));
         let command = Command::Download {
-            path: path.into(),
+            paths: vec![path.into()],
             to: to.to_owned(),
             job: job.clone(),
         };
@@ -380,7 +381,6 @@ fn a_folder_goes_in_and_comes_back_the_same() {
     );
     let (index, report) = computer.upload(first);
     assert_eq!(report.title, "Trip is stored");
-    assert_eq!(report.reveal.as_deref(), Some("Trip"));
     #[cfg(unix)]
     assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
     assert!(index.get("Trip/day 1/b.txt").is_some());
@@ -446,12 +446,101 @@ fn a_cancelled_or_broken_transfer_leaves_the_vault_open() {
     job.cancel.cancel();
     let to = user_folder("cancelled-to");
     let (_, _, report) = opened(computer.go(Command::Download {
-        path: "Notes/a.txt".into(),
+        paths: vec!["Notes/a.txt".into()],
         to: to.clone(),
         job,
     }));
     assert_eq!(report.unwrap().title, "Cancelled");
     assert!(tree(&to).is_empty());
+}
+
+#[test]
+fn files_can_be_renamed_moved_and_removed() {
+    let github = GitHub::start();
+    let mut computer = Computer::new(&github, "tidy");
+    set_up(&mut computer);
+    let mine = user_folder("tidy");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(&mine.join(name), &[name.as_bytes()[0]; 40_000]);
+        computer.upload(scan(&[mine.join(name)], "", &Index::default()));
+    }
+    let revealed = |screen: Screen| match screen {
+        Screen::Open { reveal, waste, .. } => (reveal, waste),
+        other => panic!("{other:?}"),
+    };
+    let rename = |to: &str| Command::Rename {
+        path: "a.txt".into(),
+        name: to.into(),
+    };
+    let (screen, problem) = computer.fails(rename("b.txt"));
+    assert!(matches!(screen, Screen::Open { .. }));
+    assert!(problem.contains("already taken"));
+    assert!(computer.fails(rename("x/y")).1.contains("can't be used"));
+    let (reveal, waste) = revealed(computer.go(rename("z.txt")));
+    assert_eq!(reveal, ["z.txt"]);
+    // Three small assets could be one.
+    let waste = waste.unwrap();
+    assert_eq!((waste.assets, waste.into), (3, 1));
+
+    let (reveal, _) = revealed(computer.go(Command::MoveInto {
+        paths: vec!["z.txt".into(), "b.txt".into()],
+        folder: "Old/2026".into(),
+    }));
+    assert_eq!(reveal, ["Old/2026/z.txt", "Old/2026/b.txt"]);
+
+    let job = Arc::new(Job::compact(waste.moves));
+    let (index, _, report) = opened(computer.go(Command::Compact(job)));
+    let report = report.unwrap();
+    assert_eq!(report.title, "Vault compacted");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(index.assets().count(), 1);
+    let to = user_folder("tidy-to");
+    computer.download("Old/2026/z.txt", &to, 40_000);
+    assert_eq!(std::fs::read(to.join("z.txt")).unwrap(), [b'a'; 40_000]);
+
+    let (index, ..) = opened(computer.go(Command::Remove(vec!["Old".into(), "c.txt".into()])));
+    assert_eq!(index.entries().count(), 0);
+    assert_eq!(github.state().data_assets().count(), 0);
+}
+
+#[test]
+fn adding_an_unfinished_file_again_carries_on() {
+    let github = GitHub::start();
+    let mut computer = Computer::new(&github, "unfinished");
+    set_up(&mut computer);
+    let mine = user_folder("unfinished");
+    let path = mine.join("big.bin");
+    let data: Vec<u8> = (0..2_500_000u32).map(|n| ((n * 7) >> 3) as u8).collect();
+    write(&path, &data);
+
+    // Assets here are 1 MiB, so that the file needs several.
+    let source: Box<dyn Source> = Box::new(DiskFile(path.clone()));
+    let batch = Arc::new(Batch::new(vec![("big.bin".into(), source)], 1));
+    for _ in 0..2 {
+        github.fail("/uploads/", Fault::Reply(400, vec![], "no"));
+    }
+    let mut plan = scan(std::slice::from_ref(&path), "", &Index::default());
+    plan.batch = batch;
+    let (index, report) = computer.upload(plan);
+    assert_eq!(report.title, "Stopped early");
+    let Some(Entry::Partial(partial)) = index.get("big.bin") else {
+        panic!("{:?}", index.get("big.bin"));
+    };
+    assert_eq!(partial.stored(), 1 << 20);
+
+    // It cannot be downloaded yet, which is said rather than ignored.
+    let to = user_folder("unfinished-to");
+    let report = computer.download("big.bin", &to, 0);
+    assert_eq!(report.failures.len(), 1);
+
+    let plan = scan(&[path], "", &index);
+    assert_eq!((plan.resumed, plan.already), (1, 0));
+    assert_eq!(plan.batch.total(), data.len() as u64 - (1 << 20));
+    let (index, report) = computer.upload(plan);
+    assert_eq!(report.title, "big.bin is stored");
+    assert_eq!(index.entries().count(), 1);
+    computer.download("big.bin", &to, data.len() as u64);
+    assert!(std::fs::read(to.join("big.bin")).unwrap() == data);
 }
 
 #[test]

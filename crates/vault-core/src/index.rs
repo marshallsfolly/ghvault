@@ -3,7 +3,7 @@
 //! The index is changed only through [`Change`]s, which are also what gets
 //! stored. Replaying them always gives the same index.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,11 +28,71 @@ pub struct File {
     pub extents: Vec<Extent>,
 }
 
+/// Part of an unfinished file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    /// Where in the file it belongs.
+    pub start: u64,
+    pub extent: Extent,
+}
+
+/// A file whose upload stopped part way. Adding the same file again carries on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Partial {
+    /// Of the whole file.
+    pub size: u64,
+    pub modified: i64,
+    pub added: i64,
+    /// What is stored so far, in file order.
+    pub pieces: Vec<Piece>,
+}
+
+impl Partial {
+    /// Bytes stored so far.
+    pub fn stored(&self) -> u64 {
+        self.pieces.iter().map(|p| p.extent.len).sum()
+    }
+
+    /// The parts of the file that are not stored yet.
+    pub fn missing(&self) -> Vec<Range<u64>> {
+        let mut missing = Vec::new();
+        let mut position = 0;
+        for piece in &self.pieces {
+            missing.push(position..piece.start);
+            position = piece.start + piece.extent.len;
+        }
+        missing.push(position..self.size);
+        missing.retain(|range| !range.is_empty());
+        missing
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     /// Folders exist by having files in them. This keeps an empty one.
     Folder,
     File(File),
+    Partial(Partial),
+}
+
+impl Entry {
+    /// Where its bytes are, if it has any.
+    pub fn extents(&self) -> impl Iterator<Item = &Extent> {
+        let (whole, pieces): (&[Extent], &[Piece]) = match self {
+            Self::Folder => (&[], &[]),
+            Self::File(file) => (&file.extents, &[]),
+            Self::Partial(partial) => (&[], &partial.pieces),
+        };
+        whole.iter().chain(pieces.iter().map(|p| &p.extent))
+    }
+}
+
+/// Bytes that have been copied from one asset to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub from: Extent,
+    pub asset: ObjectId,
+    pub offset: u64,
 }
 
 /// Paths use `/` between parts and have no leading or trailing `/`.
@@ -59,6 +119,11 @@ pub enum Change {
     Move {
         from: String,
         to: String,
+    },
+    /// Makes files use copies of their bytes in other assets. It names no
+    /// files, so it still holds if another computer renames or removes some.
+    Repoint {
+        moves: Vec<Moved>,
     },
 }
 
@@ -106,6 +171,28 @@ pub fn numbered(path: &str, n: u32) -> String {
     format!("{stem} ({n}){extension}")
 }
 
+/// Where all of an extent has gone, or `None` if some of it was not moved.
+/// `moves` are for its asset, in order.
+fn moved_extent(extent: &Extent, moves: &[&Moved]) -> Option<Vec<Extent>> {
+    let mut found = Vec::new();
+    let mut position = extent.offset;
+    let end = extent.offset + extent.len;
+    let first = moves.partition_point(|m| m.from.offset + m.from.len <= position);
+    for moved in &moves[first..] {
+        if position == end || moved.from.offset > position {
+            break;
+        }
+        let len = (moved.from.offset + moved.from.len).min(end) - position;
+        found.push(Extent {
+            asset: moved.asset,
+            offset: moved.offset + (position - moved.from.offset),
+            len,
+        });
+        position += len;
+    }
+    (position == end).then_some(found)
+}
+
 impl Index {
     pub fn get(&self, path: &str) -> Option<&Entry> {
         self.entries.get(path)
@@ -137,7 +224,7 @@ impl Index {
     }
 
     fn is_file(&self, path: &str) -> bool {
-        matches!(self.get(path), Some(Entry::File(_)))
+        !matches!(self.get(path), None | Some(Entry::Folder))
     }
 
     /// Everything inside a folder, at any depth, in path order. An empty path
@@ -168,13 +255,13 @@ impl Index {
         !ancestors(path).any(|p| self.is_file(p))
             && match entry {
                 Entry::Folder => !self.is_file(path),
-                Entry::File(_) => self.is_file(path) || !self.is_used(path),
+                _ => self.is_file(path) || !self.is_used(path),
             }
     }
 
-    fn check_file(&self, file: &File) -> Result<()> {
+    fn check_entry(&self, entry: &Entry) -> Result<()> {
         let mut size = 0u64;
-        for extent in &file.extents {
+        for extent in entry.extents() {
             let asset = self.assets.get(&extent.asset).ok_or(Error::Conflict)?;
             let end = extent.offset.checked_add(extent.len);
             if extent.len == 0 || end.is_none_or(|end| end > asset.len) {
@@ -182,18 +269,28 @@ impl Index {
             }
             size = size.checked_add(extent.len).ok_or(Error::Corrupt)?;
         }
-        if size != file.size {
+        let fits = match entry {
+            Entry::Folder => true,
+            Entry::File(file) => size == file.size,
+            Entry::Partial(partial) => {
+                let mut end = 0;
+                partial.pieces.iter().all(|piece| {
+                    let in_order = piece.start >= end;
+                    end = piece.start.saturating_add(piece.extent.len);
+                    in_order && end <= partial.size
+                })
+            }
+        };
+        if !fits {
             return Err(Error::Corrupt);
         }
         Ok(())
     }
 
     fn insert(&mut self, path: String, entry: Entry) {
-        if let Entry::File(file) = &entry {
-            for extent in &file.extents {
-                if let Some(asset) = self.assets.get_mut(&extent.asset) {
-                    asset.live += extent.len;
-                }
+        for extent in entry.extents() {
+            if let Some(asset) = self.assets.get_mut(&extent.asset) {
+                asset.live += extent.len;
             }
         }
         self.entries.insert(path, entry);
@@ -201,11 +298,9 @@ impl Index {
 
     fn take(&mut self, path: &str) -> Option<Entry> {
         let entry = self.entries.remove(path)?;
-        if let Entry::File(file) = &entry {
-            for extent in &file.extents {
-                if let Some(asset) = self.assets.get_mut(&extent.asset) {
-                    asset.live -= extent.len;
-                }
+        for extent in entry.extents() {
+            if let Some(asset) = self.assets.get_mut(&extent.asset) {
+                asset.live -= extent.len;
             }
         }
         Some(entry)
@@ -231,9 +326,7 @@ impl Index {
             }
             Change::Put { path, entry } => {
                 check_path(path)?;
-                if let Entry::File(file) = entry {
-                    self.check_file(file)?;
-                }
+                self.check_entry(entry)?;
                 if !self.has_room(path, entry) {
                     return Err(Error::Conflict);
                 }
@@ -262,6 +355,61 @@ impl Index {
                     }
                 }
             }
+            Change::Repoint { moves } => self.repoint(moves)?,
+        }
+        Ok(())
+    }
+
+    fn repoint(&mut self, moves: &[Moved]) -> Result<()> {
+        let mut by_asset: BTreeMap<ObjectId, Vec<&Moved>> = BTreeMap::new();
+        for moved in moves {
+            let asset = self.assets.get(&moved.asset).ok_or(Error::Conflict)?;
+            let end = moved.offset.checked_add(moved.from.len);
+            let from_end = moved.from.offset.checked_add(moved.from.len);
+            if moved.from.len == 0 || from_end.is_none() || end.is_none_or(|e| e > asset.len) {
+                return Err(Error::Corrupt);
+            }
+            by_asset.entry(moved.from.asset).or_default().push(moved);
+        }
+        for moves in by_asset.values_mut() {
+            moves.sort_by_key(|m| m.from.offset);
+        }
+        let mut changed = Vec::new();
+        for (path, entry) in &self.entries {
+            if !entry.extents().any(|e| by_asset.contains_key(&e.asset)) {
+                continue;
+            }
+            // Bytes that were not copied in full stay where they are.
+            let follow = |extent: &Extent| {
+                by_asset
+                    .get(&extent.asset)
+                    .and_then(|moves| moved_extent(extent, moves))
+                    .unwrap_or_else(|| vec![extent.clone()])
+            };
+            let entry = match entry {
+                Entry::Folder => continue,
+                Entry::File(file) => Entry::File(File {
+                    extents: file.extents.iter().flat_map(follow).collect(),
+                    ..*file
+                }),
+                Entry::Partial(partial) => {
+                    let mut pieces = Vec::new();
+                    for piece in &partial.pieces {
+                        let mut start = piece.start;
+                        for extent in follow(&piece.extent) {
+                            let len = extent.len;
+                            pieces.push(Piece { start, extent });
+                            start += len;
+                        }
+                    }
+                    Entry::Partial(Partial { pieces, ..*partial })
+                }
+            };
+            changed.push((path.clone(), entry));
+        }
+        for (path, entry) in changed {
+            self.take(&path);
+            self.insert(path, entry);
         }
         Ok(())
     }
@@ -305,6 +453,7 @@ impl Index {
                 })
             };
             let adapted = match change {
+                Change::Repoint { .. } => Some(change.clone()),
                 Change::AddAsset { id, .. } => now.asset(*id).is_none().then(|| change.clone()),
                 Change::DropAsset { id } => now
                     .asset(*id)

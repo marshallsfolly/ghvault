@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 
-export enum ButtonKind { primary, outline, quiet }
+export enum ButtonKind { primary, outline, quiet, danger }
 
 export component Button inherits Rectangle {
     in property <string> text;
@@ -26,6 +26,8 @@ export component Button inherits Rectangle {
     border-width: root.kind == ButtonKind.outline ? 1px : 0px;
     border-color: Theme.muted;
     background: !root.enabled ? (root.kind == ButtonKind.primary ? Theme.selected : transparent)
+        : root.kind == ButtonKind.danger
+        ? (touch.has-hover ? Theme.warning.mix(Theme.ink, 85%) : Theme.warning)
         : root.kind == ButtonKind.primary
         ? (touch.has-hover ? Theme.accent.mix(Theme.ink, 85%) : Theme.accent)
         : (root.kind == ButtonKind.outline && touch.has-hover ? Theme.selected : transparent);
@@ -54,11 +56,11 @@ export component Button inherits Rectangle {
         x: root.align == TextHorizontalAlignment.left ? 0px : (parent.width - self.width) / 2;
         text: root.text;
         color: !root.enabled ? Theme.muted
-            : root.kind == ButtonKind.primary ? Theme.on-accent
+            : root.kind == ButtonKind.primary || root.kind == ButtonKind.danger ? Theme.on-accent
             : root.kind == ButtonKind.outline ? Theme.ink
             : touch.has-hover ? Theme.ink : Theme.muted;
         font-size: root.kind == ButtonKind.quiet ? 14px : 16px;
-        font-weight: root.kind == ButtonKind.primary ? 600 : 500;
+        font-weight: root.kind == ButtonKind.primary || root.kind == ButtonKind.danger ? 600 : 500;
         vertical-alignment: center;
     }
 

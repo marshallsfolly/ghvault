@@ -9,6 +9,7 @@ use std::{
 use vault_core::{
     Error, Result,
     batch::Failure,
+    compact::Waste,
     download::{Wanted, local_path, unused},
     github::{
         INSTALL_URL,
@@ -16,7 +17,7 @@ use vault_core::{
         pace::Cancel,
         repo::{Repo, RepoInfo},
     },
-    index::{Entry, Index},
+    index::{Entry, Index, numbered},
     keys::RecoveryKey,
     login::LoginFile,
     vault::{Known, TransferResult, Unlock, UploadOptions, Vault},
@@ -29,6 +30,7 @@ use crate::{
     passphrase,
     storage::{DEFAULT_LIMIT, Folders, Settings},
     transfer::{Job, Report},
+    window::size,
 };
 
 /// Large assets fill a home connection with few at once, and small ones gain
@@ -52,12 +54,25 @@ pub enum Command {
     UnlockWithRecoveryKey(Secret),
     /// Stores planned files.
     Upload(Plan, Arc<Job>),
-    /// Saves a file or folder from the vault into a folder on this computer.
+    /// Saves files or folders from the vault into a folder on this computer.
     Download {
-        path: String,
+        paths: Vec<String>,
         to: PathBuf,
         job: Arc<Job>,
     },
+    /// Deletes files or folders for good.
+    Remove(Vec<String>),
+    Rename {
+        path: String,
+        name: String,
+    },
+    /// Moves files or folders into a folder in the vault, making it if needed.
+    MoveInto {
+        paths: Vec<String>,
+        folder: String,
+    },
+    /// Frees space left by removed files.
+    Compact(Arc<Job>),
     SetLimit(u64),
     Lock,
     /// Go back and pick another repository.
@@ -104,6 +119,10 @@ pub enum Screen {
         limit: u64,
         /// How a transfer went, if one just ended.
         report: Option<Report>,
+        /// Entries to go to and select.
+        reveal: Vec<String>,
+        /// What compacting would do, if it is worth it.
+        waste: Option<Waste>,
     },
 }
 
@@ -178,7 +197,11 @@ impl Flow {
             Command::RecoveryKeySaved
             | Command::SetLimit(_)
             | Command::Upload(..)
-            | Command::Download { .. } => self.opened(None).ok(),
+            | Command::Download { .. }
+            | Command::Remove(_)
+            | Command::Rename { .. }
+            | Command::MoveInto { .. }
+            | Command::Compact(_) => self.opened(None, vec![]).ok(),
             _ => None,
         };
         let mut busy = |screen| {
@@ -275,7 +298,7 @@ impl Flow {
                     key: recovery.to_text(),
                 })
             }
-            Command::RecoveryKeySaved => self.opened(None),
+            Command::RecoveryKeySaved => self.opened(None, vec![]),
             Command::Unlock(passphrase) => self.unlock(Unlock::Passphrase(&passphrase), busy),
             Command::UnlockWithRecoveryKey(text) => {
                 let key = RecoveryKey::from_text(&text).ok_or_else(|| {
@@ -285,16 +308,32 @@ impl Flow {
             }
             Command::Upload(plan, job) => {
                 let report = self.upload(&plan, &job)?;
-                self.opened(Some(report))
+                self.opened(Some(report), plan.top.into_iter().collect())
             }
-            Command::Download { path, to, job } => {
-                let report = self.download(&path, &to, &job)?;
-                self.opened(Some(report))
+            Command::Download { paths, to, job } => {
+                let report = self.download(&paths, &to, &job)?;
+                self.opened(Some(report), vec![])
+            }
+            Command::Remove(paths) => {
+                self.vault()?.remove(&paths)?;
+                self.opened(None, vec![])
+            }
+            Command::Rename { path, name } => {
+                let place = self.vault()?.rename(&path, &name)?;
+                self.opened(None, vec![place])
+            }
+            Command::MoveInto { paths, folder } => {
+                let places = self.vault()?.move_into(&paths, &folder)?;
+                self.opened(None, places)
+            }
+            Command::Compact(job) => {
+                let report = self.compact(&job)?;
+                self.opened(Some(report), vec![])
             }
             Command::SetLimit(limit) => {
                 self.limit = limit;
                 self.remember()?;
-                self.opened(None)
+                self.opened(None, vec![])
             }
             Command::Lock => {
                 self.vault = None;
@@ -405,7 +444,7 @@ impl Flow {
         self.vault = Some(vault);
         // Only a convenience, so not worth refusing to open the vault for.
         let _ = self.remember();
-        self.opened(None)
+        self.opened(None, vec![])
     }
 
     fn keep_login(&self, vault: &Vault) {
@@ -422,7 +461,11 @@ impl Flow {
         }
     }
 
-    fn opened(&self, report: Option<Report>) -> Result<Screen> {
+    fn vault(&mut self) -> Result<&mut Vault> {
+        self.vault.as_mut().ok_or(Error::NoVault)
+    }
+
+    fn opened(&self, report: Option<Report>, reveal: Vec<String>) -> Result<Screen> {
         let (_, repo) = self.current()?;
         let vault = self.vault.as_ref().ok_or(Error::NoVault)?;
         Ok(Screen::Open {
@@ -430,18 +473,14 @@ impl Flow {
             index: vault.shared_index(),
             limit: self.limit,
             report,
+            reveal,
+            waste: vault.waste(),
         })
     }
 
     fn upload(&mut self, plan: &Plan, job: &Job) -> Result<Report> {
-        let vault = self.vault.as_mut().ok_or(Error::NoVault)?;
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let options = UploadOptions {
-            at_once: UPLOADS_AT_ONCE,
-            now: now.map_or(0, |d| d.as_nanos() as i64),
-            cancel: job.cancel.clone(),
-        };
-        let mut result = vault.upload(&plan.batch, options, &job.progress);
+        let vault = self.vault()?;
+        let mut result = vault.upload(&plan.batch, options(job), &job.progress);
         if result.stopped.is_none() {
             result.stopped = vault.save(plan.folder_changes()).err();
         }
@@ -450,57 +489,90 @@ impl Flow {
             1 => "1 asset added.".to_owned(),
             n => format!("{n} assets added."),
         };
-        Ok(Report {
-            reveal: plan.top.clone(),
-            ..report(
-                result,
-                (&format!("{} is stored", plan.name), &done),
-                "Files that finished are in the vault. Add the same files again to carry on.",
-            )
-        })
+        Ok(report(
+            result,
+            (&format!("{} is stored", plan.name), &done),
+            "Finished assets are kept. Add the same files again to carry on.",
+        ))
     }
 
-    fn download(&self, path: &str, to: &Path, job: &Job) -> Result<Report> {
+    fn compact(&mut self, job: &Job) -> Result<Report> {
+        let vault = self.vault()?;
+        let frees = |vault: &Vault| vault.waste().map_or(0, |w| w.frees);
+        let before = frees(vault);
+        let result = vault.compact(&options(job), &job.progress);
+        let freed = before.saturating_sub(frees(vault));
+        Ok(report(
+            result,
+            (
+                "Vault compacted",
+                &format!("{} freed on GitHub.", size(freed)),
+            ),
+            "Every file is still stored. Compact again to finish.",
+        ))
+    }
+
+    fn download(&self, paths: &[String], to: &Path, job: &Job) -> Result<Report> {
         let vault = self.vault.as_ref().ok_or(Error::NoVault)?;
         let index = vault.index();
-        let root = unused(&local_path(to, name(path)));
         let mut wanted = Vec::new();
         let mut folders = Vec::new();
-        if let Some(Entry::File(file)) = index.get(path) {
-            wanted.push(Wanted {
-                file: file.clone(),
-                to: root.clone(),
-            });
-        }
-        for (inner, entry) in index.under(path) {
-            let to = local_path(&root, &inner[path.len() + 1..]);
-            match entry {
-                Entry::File(file) => wanted.push(Wanted {
-                    file: file.clone(),
-                    to,
-                }),
-                Entry::Folder => folders.push(to),
+        let mut unfinished = Vec::new();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            // Search results from different folders can share a name.
+            let names = std::iter::once(name(path).to_owned())
+                .chain((2..).map(|n| numbered(name(path), n)));
+            let root = names
+                .map(|name| unused(&local_path(to, &name)))
+                .find(|root| !roots.contains(root))
+                .unwrap_or_else(|| to.to_owned());
+            let own = index.get(path).map(|entry| (root.clone(), entry));
+            let inside = index
+                .under(path)
+                .map(|(inner, entry)| (local_path(&root, &inner[path.len() + 1..]), entry));
+            for (to, entry) in own.into_iter().chain(inside) {
+                match entry {
+                    Entry::File(file) => wanted.push(Wanted {
+                        file: file.clone(),
+                        to,
+                    }),
+                    Entry::Folder => folders.push(to),
+                    Entry::Partial(_) => unfinished.push(Failure {
+                        path: to.display().to_string(),
+                        reason: "its upload is unfinished".into(),
+                    }),
+                }
             }
-        }
-        if index.get(path) == Some(&Entry::Folder) {
-            folders.push(root.clone());
+            roots.push(root);
         }
         let made = folders.iter().try_for_each(std::fs::create_dir_all);
-        let result = match made {
+        let mut result = match made {
             Ok(()) => vault.download(&wanted, DOWNLOADS_AT_ONCE, &job.cancel, &job.progress),
             Err(e) => TransferResult {
                 failures: Vec::new(),
                 stopped: Some(e.into()),
             },
         };
+        result.failures.extend(unfinished);
+        let (title, place) = match &roots[..] {
+            [root] => (format!("{} is saved", job.name), root.as_path()),
+            _ => (format!("{} are saved", job.name), to),
+        };
         Ok(report(
             result,
-            (
-                &format!("{} is saved", name(path)),
-                &format!("It is in {}.", root.display()),
-            ),
+            (&title, &format!("Look in {}.", place.display())),
             &format!("Files that finished are in {}.", to.display()),
         ))
+    }
+}
+
+fn options(job: &Job) -> UploadOptions {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    UploadOptions {
+        at_once: UPLOADS_AT_ONCE,
+        now: now.map_or(0, |d| d.as_nanos() as i64),
+        cancel: job.cancel.clone(),
     }
 }
 
@@ -519,7 +591,6 @@ fn report(result: TransferResult, (title, note): (&str, &str), kept: &str) -> Re
         title,
         note,
         failures,
-        reveal: None,
     }
 }
 
@@ -573,6 +644,10 @@ fn explain(error: &Error) -> String {
         Error::UnsupportedVersion(_) => {
             "This vault was made by a newer GHVault. Please update.".into()
         }
+        Error::Conflict => {
+            "That name is already taken, or the file changed on another computer.".into()
+        }
+        Error::BadPath => "That name can't be used.".into(),
         Error::Io(why) => why.clone(),
         other => other.to_string(),
     }

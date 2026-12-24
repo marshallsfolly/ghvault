@@ -20,12 +20,12 @@ use vault_app::{
     flow::{RepoChoice, Screen, View},
     local::{Item, plan},
     transfer::{Job, Report},
-    ui::{Files, MainWindow},
+    ui::{Files, Local, MainWindow},
     window::{self, Ui},
 };
 use vault_core::{
     github::pace::Cancel,
-    index::{Change, Entry, Extent, File, Index},
+    index::{Change, Entry, Extent, File, Index, Partial, Piece},
     layout::MAX_DATA,
     object::ObjectId,
 };
@@ -73,6 +73,13 @@ fn main() {
         index: index.clone(),
         limit: 500 << 30,
         report,
+        reveal: vec![],
+        waste: Some(vault_core::compact::Waste {
+            assets: 6,
+            into: 2,
+            moves: 3 << 30,
+            frees: 1_300_000_000,
+        }),
     };
     let screens = [
         ("connect", Screen::Connect, None),
@@ -122,7 +129,6 @@ fn main() {
                         path: "/home/ada/Trip/lock".into(),
                         reason: "links are not stored".into(),
                     }],
-                    reveal: Some("Film scans".into()),
                 }),
             ),
             None,
@@ -159,8 +165,26 @@ fn main() {
                     },
                 );
             });
-            window.global::<Files>().invoke_select(1);
+            let files = window.global::<Files>();
+            files.invoke_select(7, false, false);
+            files.invoke_clear();
+            draw("waste");
+            files.invoke_select(7, false, false);
             draw("selected");
+            files.invoke_start_rename();
+            draw("renaming");
+            files.set_renaming(-1);
+            files.invoke_select(4, false, true);
+            draw("several");
+            files.invoke_move();
+            draw("move");
+            window.global::<Local>().set_naming(true);
+            draw("new-folder");
+            files.invoke_remove();
+            draw("remove");
+            files.invoke_compact();
+            draw("compact");
+            files.invoke_clear();
             let with_ui = |name: &str, act: &dyn Fn(&mut Ui)| {
                 window::with(|ui| act(ui));
                 draw(name);
@@ -231,6 +255,23 @@ fn sample() -> Index {
         let path = path.to_owned();
         index.apply(&Change::Put { path, entry }).expect("room");
     }
+    // The last asset of an upload that stopped has not arrived.
+    let id = ObjectId::parse(&format!("{:032x}", 9999)).expect("an id");
+    let len = MAX_DATA;
+    index.apply(&Change::AddAsset { id, len }).expect("room");
+    let extent = Extent {
+        asset: id,
+        offset: 0,
+        len,
+    };
+    let entry = Entry::Partial(Partial {
+        size: 3 * MAX_DATA / 2,
+        modified: 0,
+        added: 1_798_000_000_000_000_000,
+        pieces: vec![Piece { start: 0, extent }],
+    });
+    let path = "Garden timelapse.mp4".to_owned();
+    index.apply(&Change::Put { path, entry }).expect("room");
     index
 }
 

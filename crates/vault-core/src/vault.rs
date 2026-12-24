@@ -1,7 +1,7 @@
 //! A vault in a GitHub repository: opening it, adding files, reading them back.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Read},
     ops::Range,
@@ -18,13 +18,14 @@ use sha2::{Digest, Sha256};
 use crate::{
     Error, Result,
     batch::{AssetReader, Batch, Failure},
+    compact,
     github::{
         pace::Cancel,
         repo::{Link, RemoteAsset, Repo},
     },
     header::VaultHeader,
     hex,
-    index::{Change, Index},
+    index::{Change, Entry, Index, check_path},
     keys::{MasterKey, RecoveryKey},
     object::ObjectId,
     read::Store,
@@ -39,6 +40,14 @@ const DATA_RELEASE: &str = "vault-";
 const RELEASE_CAPACITY: usize = 1000;
 /// Save the index after this many assets, so a crash loses little progress.
 const SAVE_EVERY: usize = 16;
+/// Or after this many bytes, which is one full asset.
+const SAVE_EVERY_BYTES: u64 = 2_000_000_000;
+/// Assets that no index mentions may belong to an upload on another computer,
+/// unless they are older than this.
+const LEFTOVER_AGE: i64 = 24 * 3600;
+/// Check that uploads are still there if saving them took this long, well
+/// before another computer could take them for leftovers.
+const RECHECK_AFTER: u64 = 12 * 3600 * 1000;
 const UPLOAD_TRIES: u32 = 5;
 const SAVE_TRIES: u32 = 10;
 
@@ -102,9 +111,13 @@ pub struct Vault {
     /// Encrypted size of each segment loaded or saved.
     sizes: BTreeMap<ObjectId, u64>,
     cache: Cache,
-    remote: Remote,
+    remote: Arc<Remote>,
+    /// The spare copy of the index, in a release.
+    index_copies: BTreeMap<String, RemoteAsset>,
     /// Uploaded files that could not be added to the index yet.
     unsaved: Vec<Change>,
+    /// When the oldest upload that is not saved yet was finished.
+    unsaved_since: Option<u64>,
 }
 
 impl Vault {
@@ -141,9 +154,11 @@ impl Vault {
             }
             Err(e) => return Err(e),
         };
+        let (remote, index_copies) = Remote::load(&repo)?;
         let mut vault = Self {
             cache: Cache::new(cache_dir, repo.name()),
-            remote: Remote::load(&repo)?,
+            remote,
+            index_copies,
             repo,
             master,
             header,
@@ -153,11 +168,12 @@ impl Vault {
             segments: BTreeMap::new(),
             sizes: BTreeMap::new(),
             unsaved: Vec::new(),
+            unsaved_since: None,
         };
         vault.cache.clear()?;
         vault.cache.write_header(&vault.header)?;
         // Copies left by an earlier vault, if any, are of no use to this one.
-        for (_, asset) in std::mem::take(&mut vault.remote.index_copies) {
+        for (_, asset) in std::mem::take(&mut vault.index_copies) {
             vault.repo.delete_asset(asset.id)?;
         }
         vault.copy_index()?;
@@ -204,9 +220,11 @@ impl Vault {
             None => header.open(unlock)?,
         };
         cache.write_header(&header)?;
+        let (remote, index_copies) = Remote::load(&repo)?;
         let mut vault = Self {
             head: cache.head(),
-            remote: Remote::load(&repo)?,
+            remote,
+            index_copies,
             cache,
             repo,
             master,
@@ -216,6 +234,7 @@ impl Vault {
             segments: BTreeMap::new(),
             sizes: BTreeMap::new(),
             unsaved: Vec::new(),
+            unsaved_since: None,
         };
         vault.load(commit, &files)?;
         Ok(vault)
@@ -240,7 +259,7 @@ impl Vault {
 
     /// Where to read files from, for [`crate::read`].
     pub fn store(&self) -> &impl Store {
-        &self.remote
+        &*self.remote
     }
 
     /// Picks up changes saved by other computers.
@@ -307,19 +326,299 @@ impl Vault {
 
     /// Adds uploaded files to the index. If that fails, they are kept and
     /// included in the next attempt, so nothing has to be uploaded again.
-    fn save_uploaded(&mut self, changes: Vec<Change>) -> Result<()> {
+    ///
+    /// `put` remembers how each file was last recorded, by the path it was
+    /// planned for. Someone may have used or changed that path since.
+    fn save_uploaded(
+        &mut self,
+        changes: Vec<Change>,
+        put: &mut HashMap<String, Entry>,
+    ) -> Result<()> {
         let mut pending = std::mem::take(&mut self.unsaved);
-        pending.extend(changes);
-        let result = self.save_from(&mut pending);
-        if result.is_err() {
-            self.unsaved = pending;
+        let mut result = self.settle(&mut pending, changes, put);
+        if result.is_ok() {
+            match self.are_gone(&pending) {
+                Ok(false) => result = self.save_from(&mut pending),
+                Ok(true) => {
+                    // They can never be saved, so do not try again.
+                    self.unsaved_since = None;
+                    return Err(Error::Io(
+                        "The upload was paused for too long. Add the files again.".into(),
+                    ));
+                }
+                Err(e) => result = Err(e),
+            }
+        }
+        match result {
+            Ok(()) => self.unsaved_since = None,
+            Err(_) => self.unsaved = pending,
         }
         result
     }
 
+    /// Adds changes to `pending`, at paths where they replace nothing but
+    /// earlier versions of themselves.
+    fn settle(
+        &self,
+        pending: &mut Vec<Change>,
+        changes: Vec<Change>,
+        put: &mut HashMap<String, Entry>,
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut next = Index::clone(&self.index);
+        let mut result = pending.iter().try_for_each(|change| next.apply(change));
+        for mut change in changes {
+            if let Change::Put { path, entry } = &mut change {
+                let last = put.insert(path.clone(), entry.clone());
+                let place = last.and_then(|last| {
+                    if next.get(path) == Some(&last) {
+                        return Some(path.clone());
+                    }
+                    let mut entries = next.entries();
+                    let found = entries.find(|(_, entry)| **entry == last);
+                    found.map(|(path, _)| path.to_owned())
+                });
+                *path = place.unwrap_or_else(|| next.unused_path(path));
+            }
+            result = result.and_then(|()| next.apply(&change));
+            pending.push(change);
+        }
+        result
+    }
+
+    /// After a long pause, such as a computer asleep, finds out whether uploads
+    /// were taken for leftovers in the meantime.
+    fn are_gone(&mut self, changes: &[Change]) -> Result<bool> {
+        let now = self.repo.client.now();
+        let since = *self.unsaved_since.get_or_insert(now);
+        if now.saturating_sub(since) < RECHECK_AFTER {
+            return Ok(false);
+        }
+        self.reload()?;
+        let there = lock(&self.remote.assets);
+        Ok(changes.iter().any(|change| match change {
+            Change::AddAsset { id, .. } => !there.contains_key(id),
+            _ => false,
+        }))
+    }
+
+    /// Lists again what is in the releases.
+    fn reload(&mut self) -> Result<()> {
+        (self.remote, self.index_copies) = Remote::load(&self.repo)?;
+        Ok(())
+    }
+
     /// Tries again to add files that were uploaded but not saved.
     pub fn save_unsaved(&mut self) -> Result<()> {
-        self.save_uploaded(Vec::new())
+        self.save_uploaded(Vec::new(), &mut HashMap::new())
+    }
+
+    /// Removes files, and folders with everything in them. Assets that nothing
+    /// else uses are deleted straight away.
+    pub fn remove(&mut self, paths: &[String]) -> Result<()> {
+        let mut gone = BTreeSet::new();
+        for path in paths {
+            if self.index.get(path).is_some() {
+                gone.insert(path.clone());
+            }
+            gone.extend(self.index.under(path).map(|(inner, _)| inner.to_owned()));
+        }
+        let entries = gone.iter().filter_map(|path| self.index.get(path));
+        let used: HashSet<ObjectId> = entries.flat_map(Entry::extents).map(|e| e.asset).collect();
+        let changes = gone.into_iter().map(|path| Change::Remove { path });
+        self.save_and_free(changes.collect(), paths, used)
+    }
+
+    /// Moves files or folders into another folder, which need not exist yet.
+    /// Returns where they ended up, numbered if a name was taken.
+    pub fn move_into(&mut self, paths: &[String], folder: &str) -> Result<Vec<String>> {
+        let mut next = Index::clone(&self.index);
+        let mut changes = Vec::new();
+        let mut places = Vec::new();
+        for from in paths {
+            let name = from.rsplit('/').next().unwrap_or(from);
+            let to = match folder {
+                "" => name.to_owned(),
+                _ => format!("{folder}/{name}"),
+            };
+            if to == *from {
+                places.push(to);
+                continue;
+            }
+            let to = next.unused_path(&to);
+            let change = Change::Move {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            next.apply(&change)?;
+            changes.push(change);
+            places.push(to);
+        }
+        self.save_and_free(changes, paths, HashSet::new())?;
+        Ok(places)
+    }
+
+    /// Gives a file or folder another name, and returns its new path. Fails
+    /// with [`Error::Conflict`] if the name is taken.
+    pub fn rename(&mut self, path: &str, name: &str) -> Result<String> {
+        if name.contains('/') {
+            return Err(Error::BadPath);
+        }
+        let to = match path.rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{name}"),
+            None => name.to_owned(),
+        };
+        check_path(&to)?;
+        if to != path {
+            self.save(vec![Change::Move {
+                from: path.to_owned(),
+                to: to.clone(),
+            }])?;
+        }
+        Ok(to)
+    }
+
+    /// Saves changes that take `paths` away, keeping the folders they were in,
+    /// then deletes those of `candidates` that nothing uses any more.
+    fn save_and_free(
+        &mut self,
+        mut changes: Vec<Change>,
+        paths: &[String],
+        candidates: HashSet<ObjectId>,
+    ) -> Result<()> {
+        let mut next = Index::clone(&self.index);
+        for change in &changes {
+            next.apply(change)?;
+        }
+        let is_taken = |folder: &str| {
+            let inside = |p: &String| folder == p || folder.starts_with(&format!("{p}/"));
+            paths.iter().any(inside)
+        };
+        for (folder, _) in paths.iter().filter_map(|p| p.rsplit_once('/')) {
+            if !next.is_used(folder) && !is_taken(folder) {
+                let change = Change::Put {
+                    path: folder.to_owned(),
+                    entry: Entry::Folder,
+                };
+                next.apply(&change)?;
+                changes.push(change);
+            }
+        }
+        let dead = drop_dead(&next, candidates, &mut changes);
+        self.save(changes)?;
+        self.free(&dead);
+        Ok(())
+    }
+
+    /// Deletes assets that are no longer in the index. What cannot be deleted
+    /// now is a leftover, which compacting deals with.
+    fn free(&self, assets: &[ObjectId]) {
+        for id in assets {
+            // Another computer may have been using it after all.
+            if self.index.asset(*id).is_some() {
+                continue;
+            }
+            let held = lock(&self.remote.assets).get(id).map(|held| held.id);
+            let Some(held) = held else { continue };
+            if self.repo.delete_asset(held).is_err() {
+                break;
+            }
+            lock(&self.remote.assets).remove(id);
+            lock(&self.remote.links).remove(id);
+        }
+    }
+
+    /// Assets on GitHub that no index mentions, left by interrupted work.
+    fn leftovers(&self) -> Vec<(ObjectId, u64)> {
+        let assets = lock(&self.remote.assets);
+        let copies = self.index_copies.values().filter_map(RemoteAsset::created);
+        // By GitHub's clock, because this computer's may be wrong.
+        let now = assets
+            .values()
+            .filter_map(|a| a.created)
+            .chain(copies)
+            .max();
+        let old = |created: Option<i64>| match (created, now) {
+            (Some(created), Some(now)) => now - created > LEFTOVER_AGE,
+            _ => false,
+        };
+        assets
+            .iter()
+            .filter(|(id, held)| old(held.created) && self.index.asset(**id).is_none())
+            .map(|(id, held)| (*id, held.size))
+            .collect()
+    }
+
+    /// What compacting would do now, or `None` if it is not worth it.
+    pub fn waste(&self) -> Option<compact::Waste> {
+        let mut waste = compact::plan(&self.index).waste(&self.index);
+        for (_, size) in self.leftovers() {
+            waste.assets += 1;
+            waste.frees += size;
+        }
+        (waste.assets > 0).then_some(waste)
+    }
+
+    /// Packs what is still in use from part-empty assets into new ones, then
+    /// deletes the old ones.
+    ///
+    /// An old asset is deleted only once the index no longer needs it, so
+    /// stopping at any point loses nothing.
+    pub fn compact(&mut self, options: &UploadOptions, progress: &Progress) -> TransferResult {
+        let failed = |e| TransferResult {
+            failures: Vec::new(),
+            stopped: Some(e),
+        };
+        // In this order, an asset that is listed but not in the index is not
+        // about to be mentioned by an index we have not seen.
+        if let Err(e) = self.reload().and_then(|()| self.refresh()) {
+            return failed(e);
+        }
+        let plan = compact::plan(&self.index);
+        let old: HashSet<ObjectId> = plan.rebuild.iter().copied().collect();
+        let ranges = compact::live_ranges(&self.index, &old);
+        let sources = ranges.iter().map(|range| {
+            let len = self.index.asset(range.asset).map_or(0, |a| a.len);
+            compact::Stored::new(
+                self.remote.clone(),
+                self.master.copy(),
+                self.repo.client.cancelled_by(options.cancel.clone()),
+                range.clone(),
+                len,
+            )
+        });
+        let batch = compact::batch(sources);
+        let mut result = self.send(&batch, options, progress, &mut |vault, last| {
+            let mut changes = compact::changes(&ranges, batch.take_changes(options.now));
+            let mut next = Index::clone(&vault.index);
+            for change in &changes {
+                next.apply(change)?;
+            }
+            // At the end, also what earlier interruptions left empty.
+            let candidates = match last {
+                true => next.assets().map(|(id, _)| id).collect(),
+                false => old.clone(),
+            };
+            let dead = drop_dead(&next, candidates, &mut changes);
+            vault.save(changes)?;
+            vault.free(&dead);
+            Ok(())
+        });
+        if self.unsaved.is_empty() {
+            self.unsaved_since = None;
+        }
+        if result.stopped.is_none() {
+            let leftovers: Vec<_> = self.leftovers().into_iter().map(|(id, _)| id).collect();
+            self.free(&leftovers);
+        }
+        // Its parts have no names that mean anything to the user.
+        result.failures.truncate(1);
+        for failure in &mut result.failures {
+            failure.path = "Some stored data could not be moved".into();
+        }
+        result
     }
 
     /// On failure, `changes` still holds what was not saved, in a form that
@@ -398,9 +697,9 @@ impl Vault {
 
     /// Makes the `index` release match what is in git.
     fn copy_index(&mut self) -> Result<()> {
-        let mut copies = std::mem::take(&mut self.remote.index_copies);
+        let mut copies = std::mem::take(&mut self.index_copies);
         let result = self.copy_index_into(&mut copies);
-        self.remote.index_copies = copies;
+        self.index_copies = copies;
         result
     }
 
@@ -445,20 +744,35 @@ impl Vault {
         options: UploadOptions,
         progress: &Progress,
     ) -> TransferResult {
+        let resumed = batch.resumed();
+        let mut put = resumed.map(|(path, e)| (path.to_owned(), e)).collect();
+        self.send(batch, &options, progress, &mut |vault, _| {
+            vault.save_uploaded(batch.take_changes(options.now), &mut put)
+        })
+    }
+
+    /// Uploads a batch, calling `save` now and then, and with `true` at the end.
+    fn send(
+        &mut self,
+        batch: &Batch,
+        options: &UploadOptions,
+        progress: &Progress,
+        save: &mut dyn FnMut(&mut Self, bool) -> Result<()>,
+    ) -> TransferResult {
         let next = AtomicU64::new(0);
         let stop = AtomicBool::new(false);
         let repo = self.repo.cancelled_by(options.cancel.clone());
         let mut stopped = None;
-        // Workers need the key and the asset list while we change the index.
-        let master = MasterKey(self.master.0.clone());
-        let releases = self.remote.take_releases();
+        // Workers need the key and the releases while we change the index.
+        let master = self.master.copy();
+        let remote = self.remote.clone();
 
         std::thread::scope(|scope| {
             let (results, finished) = mpsc::channel();
             for _ in 0..options.at_once.clamp(1, 8) {
                 let results = results.clone();
-                let (next, stop, repo, master, releases) =
-                    (&next, &stop, &repo, &master, &releases);
+                let (next, stop, repo, master) = (&next, &stop, &repo, &master);
+                let releases = &remote.releases;
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         let asset = next.fetch_add(1, Ordering::Relaxed) as usize;
@@ -478,20 +792,23 @@ impl Vault {
             }
             drop(results);
 
-            let mut unsaved = 0;
+            let (mut unsaved, mut unsaved_bytes) = (0, 0);
             for sent in finished {
                 match sent {
                     Ok((id, asset)) => {
-                        lock(&self.remote.assets).insert(id, asset.id);
                         unsaved += 1;
+                        unsaved_bytes += asset.size;
+                        lock(&self.remote.assets).insert(id, Held::from(&asset));
+                        let now = self.repo.client.now();
+                        self.unsaved_since.get_or_insert(now);
                     }
                     Err(e) => {
                         stopped.get_or_insert(e);
                     }
                 }
-                if unsaved == SAVE_EVERY {
-                    unsaved = 0;
-                    if let Err(e) = self.save_uploaded(batch.take_changes(options.now)) {
+                if unsaved == SAVE_EVERY || unsaved_bytes >= SAVE_EVERY_BYTES {
+                    (unsaved, unsaved_bytes) = (0, 0);
+                    if let Err(e) = save(self, false) {
                         stop.store(true, Ordering::Relaxed);
                         stopped = Some(e);
                         break;
@@ -499,8 +816,7 @@ impl Vault {
                 }
             }
         });
-        self.remote.releases = releases;
-        if let Err(e) = self.save_uploaded(batch.take_changes(options.now)) {
+        if let Err(e) = save(self, true) {
             stopped.get_or_insert(e);
         }
         TransferResult {
@@ -508,6 +824,19 @@ impl Vault {
             stopped,
         }
     }
+}
+
+/// Adds changes that drop those of `candidates` that nothing uses, and returns
+/// them.
+fn drop_dead(
+    next: &Index,
+    candidates: HashSet<ObjectId>,
+    changes: &mut Vec<Change>,
+) -> Vec<ObjectId> {
+    let is_dead = |id: &ObjectId| next.asset(*id).is_some_and(|a| a.live == 0);
+    let dead: Vec<ObjectId> = candidates.into_iter().filter(is_dead).collect();
+    changes.extend(dead.iter().map(|id| Change::DropAsset { id: *id }));
+    dead
 }
 
 /// Whether a failed save could have reached the repository, or could work if
@@ -680,24 +1009,41 @@ impl Releases {
 }
 
 /// What is in the repository's releases, and links for downloading it.
-struct Remote {
+pub(crate) struct Remote {
     repo: Repo,
     releases: Releases,
-    assets: Mutex<HashMap<ObjectId, u64>>,
+    assets: Mutex<HashMap<ObjectId, Held>>,
     links: Mutex<HashMap<ObjectId, Link>>,
     index_release: Mutex<Option<u64>>,
-    index_copies: BTreeMap<String, RemoteAsset>,
+}
+
+/// An asset as GitHub has it.
+struct Held {
+    id: u64,
+    size: u64,
+    created: Option<i64>,
+}
+
+impl From<&RemoteAsset> for Held {
+    fn from(asset: &RemoteAsset) -> Self {
+        Self {
+            id: asset.id,
+            size: asset.size,
+            created: asset.created(),
+        }
+    }
 }
 
 impl Remote {
-    fn load(repo: &Repo) -> Result<Self> {
+    /// Also returns the spare copies of the index, by name.
+    fn load(repo: &Repo) -> Result<(Arc<Self>, BTreeMap<String, RemoteAsset>)> {
+        let mut index_copies = BTreeMap::new();
         let mut remote = Self {
             repo: repo.clone(),
             releases: Releases::default(),
             assets: Mutex::default(),
             links: Mutex::default(),
             index_release: Mutex::default(),
-            index_copies: BTreeMap::new(),
         };
         let mut spaces = Vec::new();
         for release in repo.releases()? {
@@ -705,7 +1051,7 @@ impl Remote {
             if release.tag_name == INDEX_RELEASE {
                 *lock(&remote.index_release) = Some(release.id);
                 let copies = repo.assets(release.id)?.into_iter();
-                remote.index_copies = copies.map(|a| (a.name.clone(), a)).collect();
+                index_copies = copies.map(|a| (a.name.clone(), a)).collect();
             } else if let Some(number) = number.and_then(|n| n.parse().ok()) {
                 let assets = repo.assets(release.id)?;
                 spaces.push(Space {
@@ -717,17 +1063,13 @@ impl Remote {
             }
         }
         remote.releases = Releases(Mutex::new(spaces));
-        Ok(remote)
+        Ok((Arc::new(remote), index_copies))
     }
 
     fn note(&self, assets: &[RemoteAsset]) {
         let done = assets.iter().filter(|a| a.state == "uploaded");
-        let ids = done.filter_map(|a| Some((ObjectId::parse(&a.name)?, a.id)));
+        let ids = done.filter_map(|a| Some((ObjectId::parse(&a.name)?, Held::from(a))));
         lock(&self.assets).extend(ids);
-    }
-
-    fn take_releases(&mut self) -> Releases {
-        std::mem::take(&mut self.releases)
     }
 
     fn index_release(&self) -> Result<u64> {
@@ -743,14 +1085,15 @@ impl Remote {
     /// Finds an asset, looking again in case another computer added it.
     fn find(&self, id: ObjectId) -> Result<u64> {
         if let Some(found) = lock(&self.assets).get(&id) {
-            return Ok(*found);
+            return Ok(found.id);
         }
         for release in self.repo.releases()? {
             if release.tag_name.starts_with(DATA_RELEASE) {
                 self.note(&self.repo.assets(release.id)?);
             }
         }
-        lock(&self.assets).get(&id).copied().ok_or(Error::Http {
+        let found = lock(&self.assets).get(&id).map(|held| held.id);
+        found.ok_or(Error::Http {
             status: 404,
             message: format!("asset {id} is missing"),
         })
@@ -759,6 +1102,13 @@ impl Remote {
 
 impl Store for Remote {
     fn open(&self, asset: ObjectId, range: Range<u64>) -> Result<Box<dyn Read + '_>> {
+        Ok(self.fetch(asset, range)?)
+    }
+}
+
+impl Remote {
+    /// Opens a byte range of an asset as stored.
+    pub(crate) fn fetch(&self, asset: ObjectId, range: Range<u64>) -> Result<Box<dyn Read + Send>> {
         let known = lock(&self.links).get(&asset).cloned();
         if let Some(link) = known
             && let Some(body) = self.repo.open_link(&link, range.start, range.end)?

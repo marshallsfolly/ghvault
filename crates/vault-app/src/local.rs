@@ -10,7 +10,7 @@ use std::{
 
 use vault_core::{
     Error, Result,
-    batch::{Batch, DiskFile, Failure, Source, Stamp},
+    batch::{Batch, DiskFile, Failure, Queued, Source, Stamp},
     github::pace::Cancel,
     index::{Change, Entry, Index, numbered},
     layout::MAX_BLOCKS,
@@ -105,6 +105,8 @@ pub struct Plan {
     folders: Vec<String>,
     /// Files left out because the vault has them, unchanged.
     pub already: usize,
+    /// Unfinished files that this carries on with.
+    pub resumed: usize,
     /// Files that cannot be stored.
     pub skipped: Vec<Failure>,
     /// Where the first pick ends up.
@@ -128,7 +130,7 @@ impl Plan {
 struct Scan<'a> {
     index: &'a Index,
     cancel: &'a Cancel,
-    files: Vec<(String, Box<dyn Source>)>,
+    files: Vec<Queued>,
     /// Paths given to files so far.
     taken: HashSet<String>,
     folders: Vec<String>,
@@ -165,7 +167,8 @@ pub fn plan(picks: &[PathBuf], into: &str, index: &Index, cancel: &Cancel) -> Re
     };
     Ok(Plan {
         name,
-        batch: Arc::new(Batch::new(scan.files, MAX_BLOCKS)),
+        resumed: scan.files.iter().filter(|f| f.have.is_some()).count(),
+        batch: Arc::new(Batch::resuming(scan.files, MAX_BLOCKS)),
         folders: scan.folders,
         already: scan.already,
         skipped: scan.skipped,
@@ -227,7 +230,7 @@ impl Scan<'_> {
     fn folder(&mut self, path: &Path, target: String) -> Result<String> {
         // A file in the vault may have this name.
         let target = match self.index.get(&target) {
-            Some(Entry::File(_)) => self.index.unused_path(&target),
+            Some(Entry::File(_) | Entry::Partial(_)) => self.index.unused_path(&target),
             _ => target,
         };
         let entries = fs::read_dir(path).and_then(Iterator::collect::<io::Result<Vec<_>>>);
@@ -250,8 +253,16 @@ impl Scan<'_> {
 
     fn file(&mut self, source: DiskFile, stamp: Stamp, target: String) -> String {
         let mut path = target.clone();
+        let mut have = None;
         for n in 2.. {
             match self.index.get(&path) {
+                Some(Entry::Partial(p))
+                    if (p.size, p.modified) == (stamp.size, stamp.modified)
+                        && !self.taken.contains(&path) =>
+                {
+                    have = Some(p.clone());
+                    break;
+                }
                 Some(Entry::File(f)) if (f.size, f.modified) == (stamp.size, stamp.modified) => {
                     self.already += 1;
                     return path;
@@ -263,9 +274,27 @@ impl Scan<'_> {
             }
         }
         self.taken.insert(path.clone());
-        self.files.push((path.clone(), Box::new(source)));
+        self.files.push(Queued {
+            path: path.clone(),
+            source: Box::new(source),
+            have,
+        });
         path
     }
+}
+
+/// Bytes of the finished files among some vault paths.
+pub fn bytes_to_download(index: &Index, paths: &[String]) -> u64 {
+    let entries = paths.iter().flat_map(|path| {
+        let inside = index.under(path).map(|(_, entry)| entry);
+        index.get(path).into_iter().chain(inside)
+    });
+    entries
+        .map(|entry| match entry {
+            Entry::File(file) => file.size,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// A folder's name for people, where the root of a disk has none.

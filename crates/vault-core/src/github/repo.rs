@@ -45,6 +45,52 @@ pub struct RemoteAsset {
     pub state: String,
     /// `sha256:` and hex, when GitHub has worked it out.
     pub digest: Option<String>,
+    /// Such as `2026-12-24T03:20:40Z`.
+    #[serde(default)]
+    pub created_at: String,
+}
+
+impl RemoteAsset {
+    /// Seconds since 1970 by GitHub's clock, or `None` if it did not say.
+    pub(crate) fn created(&self) -> Option<i64> {
+        let number =
+            |range: std::ops::Range<usize>| self.created_at.get(range)?.parse::<i64>().ok();
+        let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+        let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+        // Counting years from March puts the leap day last.
+        let (year, month) = match month {
+            3.. => (year, month - 3),
+            _ => (year - 1, month + 9),
+        };
+        let leap_days = year / 4 - year / 100 + year / 400;
+        let days = year * 365 + leap_days + (153 * month + 2) / 5 + day - 1 - 719_468;
+        Some(((days * 24 + hour) * 60 + minute) * 60 + second)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_times_are_understood() {
+        let created = |text: &str| {
+            let asset = RemoteAsset {
+                id: 1,
+                name: String::new(),
+                size: 0,
+                state: String::new(),
+                digest: None,
+                created_at: text.into(),
+            };
+            asset.created()
+        };
+        assert_eq!(created("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(created("2000-02-29T12:00:00Z"), Some(951_825_600));
+        assert_eq!(created("2000-03-01T00:00:01Z"), Some(951_868_801));
+        assert_eq!(created("2026-12-24T03:20:40Z"), Some(1_798_082_440));
+        assert_eq!(created(""), None);
+    }
 }
 
 /// Where to download an asset from.
@@ -266,7 +312,7 @@ impl Repo {
         link: &Link,
         start: u64,
         end: u64,
-    ) -> Result<Option<impl Read + use<>>> {
+    ) -> Result<Option<impl Read + Send + use<>>> {
         let reply = self.client.get_range(&link.0, start, end)?;
         let range = reply.headers().get("content-range");
         let range = range.and_then(|r| r.to_str().ok()).unwrap_or_default();

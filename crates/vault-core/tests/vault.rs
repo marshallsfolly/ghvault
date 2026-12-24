@@ -16,9 +16,9 @@ use std::{
 use common::Rng;
 use vault_core::{
     Error, Result,
-    batch::{Batch, DiskFile, ReadSeek, Source, Stamp},
+    batch::{Batch, DiskFile, Queued, ReadSeek, Source, Stamp},
     header::VaultHeader,
-    index::{Change, Entry, File, Index},
+    index::{Change, Entry, Extent, File, Index, Moved, Partial},
     keys::MasterKey,
     layout::{BLOCK_DATA, BLOCK_STORED},
     object::ObjectId,
@@ -299,16 +299,174 @@ fn retries_get_new_ids_and_progress_can_be_saved_part_way() {
     cloud.upload(&batch, 0);
     assert!(!cloud.assets.contains_key(&dropped_id));
     apply(&mut index, &batch.take_changes(1));
-    assert_eq!(paths(&index), ["early"]);
+    assert_eq!(paths(&index), ["early", "late"]);
 
     cloud.upload(&batch, 2);
     apply(&mut index, &batch.take_changes(1));
-    assert_eq!(paths(&index), ["early"]);
+    assert_eq!(paths(&index), ["early", "late"]);
+    // The start of it shares the first asset, and the middle is missing.
+    let middle = MIB as u64 - 2..2 * MIB as u64 - 2;
+    assert_eq!(partial(&index, "late").missing(), [middle]);
+    assert!(batch.take_changes(1).is_empty(), "nothing new to report");
 
     cloud.upload(&batch, 1);
     apply(&mut index, &batch.take_changes(1));
     assert!(cloud.read(&index, "late") == data);
     assert!(batch.take_changes(1).is_empty());
+}
+
+fn partial<'a>(index: &'a Index, path: &str) -> &'a Partial {
+    match index.get(path) {
+        Some(Entry::Partial(partial)) => partial,
+        other => panic!("{path}: {other:?}"),
+    }
+}
+
+#[test]
+fn an_unfinished_file_carries_on_where_it_stopped() {
+    let data = Rng(8).bytes(5 * MIB + 10);
+    let (mut cloud, mut index) = (Cloud::default(), Index::default());
+    let batch = Batch::new(vec![steady("big", &data)], 1);
+    cloud.upload(&batch, 1);
+    cloud.upload(&batch, 4);
+    apply(&mut index, &batch.take_changes(1));
+    assert_eq!(partial(&index, "big").stored(), 2 * MIB as u64);
+
+    let again = |modified: bool, index: &Index| {
+        let (path, source) = fake("big", &data, if modified { 0 } else { usize::MAX });
+        let have = Some(partial(index, "big").clone());
+        Batch::resuming(vec![Queued { path, source, have }], 2)
+    };
+    // An edited file starts afresh.
+    assert_eq!(again(true, &index).total(), data.len() as u64);
+
+    // Stop once more, then finish.
+    let batch = again(false, &index);
+    assert_eq!(batch.total(), 3 * MIB as u64 + 10);
+    cloud.upload(&batch, 1);
+    apply(&mut index, &batch.take_changes(1));
+    assert_eq!(partial(&index, "big").stored(), 3 * MIB as u64 + 10);
+    let batch = again(false, &index);
+    assert_eq!(batch.total(), 2 * MIB as u64);
+    apply(&mut index, &cloud.store(&batch));
+    assert!(cloud.read(&index, "big") == data);
+    assert!(index.assets().all(|(_, a)| a.live > 0));
+}
+
+/// Copies whole assets into new ones, as compacting does, and drops the old.
+fn copy_assets(cloud: &mut Cloud, index: &Index, name: &str) -> Vec<Change> {
+    let old: Vec<_> = index.assets().map(|(id, _)| id).collect();
+    let mut changes = Vec::new();
+    for from in old {
+        let plain = read_asset(cloud, index, from);
+        // Split in two at an odd place, so that files are split too.
+        let (left, right) = plain.split_at(plain.len() / 3);
+        let mut offset = 0;
+        for half in [left, right] {
+            let stored = cloud.store(&Batch::new(vec![steady(name, half)], 4));
+            for change in stored {
+                match change {
+                    Change::Put {
+                        entry: Entry::File(file),
+                        ..
+                    } => {
+                        let to = &file.extents[0];
+                        changes.push(Change::Repoint {
+                            moves: vec![Moved {
+                                from: Extent {
+                                    asset: from,
+                                    offset,
+                                    len: to.len,
+                                },
+                                asset: to.asset,
+                                offset: to.offset,
+                            }],
+                        });
+                    }
+                    other => changes.push(other),
+                }
+            }
+            offset += half.len() as u64;
+        }
+        changes.push(Change::DropAsset { id: from });
+    }
+    // One change must cover both halves, or files across them stay put.
+    let mut moves = Vec::new();
+    changes.retain(|change| match change {
+        Change::Repoint { moves: some } => {
+            moves.extend(some.clone());
+            false
+        }
+        _ => true,
+    });
+    let drops = changes.partition_point(|c| matches!(c, Change::AddAsset { .. }));
+    changes.insert(drops, Change::Repoint { moves });
+    changes
+}
+
+fn read_asset(cloud: &Cloud, index: &Index, asset: ObjectId) -> Vec<u8> {
+    let len = index.asset(asset).unwrap().len;
+    let extents = vec![Extent {
+        asset,
+        offset: 0,
+        len,
+    }];
+    let whole = File {
+        size: len,
+        modified: 0,
+        added: 0,
+        extents,
+    };
+    let mut out = Vec::new();
+    read::read_file(cloud, &MASTER, index, &whole, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn copied_bytes_are_followed_even_if_files_moved_meanwhile() {
+    let mut cloud = Cloud::default();
+    let mut base = Index::default();
+    let files: [(&str, &[u8]); 3] = [("a", &[1; 3000]), ("b", &[2; 3000]), ("c", &[3; 100])];
+    apply(&mut base, &add(&mut cloud, &files));
+    let ours = copy_assets(&mut cloud, &base, "copy");
+
+    let theirs = [
+        Change::Move {
+            from: "a".into(),
+            to: "dir/a".into(),
+        },
+        Change::Remove { path: "c".into() },
+    ];
+    let merged = merge(&base, &theirs, &ours);
+    assert_eq!(paths(&merged), ["b", "dir/a"]);
+    assert_eq!(cloud.read(&merged, "dir/a"), [1; 3000]);
+    assert_eq!(cloud.read(&merged, "b"), [2; 3000]);
+    let old = base.assets().next().unwrap().0;
+    assert_eq!(merged.asset(old), None);
+    let live: u64 = merged.assets().map(|(_, a)| a.live).sum();
+    assert_eq!(live, 6000);
+
+    // Both copied the same asset: one copy is used and the other is waste.
+    let twice = copy_assets(&mut cloud, &base, "copy");
+    let merged = merge(&base, &twice, &ours);
+    assert_eq!(cloud.read(&merged, "a"), [1; 3000]);
+    let live: u64 = merged.assets().map(|(_, a)| a.live).sum();
+    assert_eq!(live, 6100);
+
+    // Bytes that were only partly copied stay where they were.
+    let mut some = ours.clone();
+    some.retain(|c| !matches!(c, Change::DropAsset { .. }));
+    for change in &mut some {
+        if let Change::Repoint { moves } = change {
+            moves.truncate(1);
+        }
+    }
+    let mut index = base.clone();
+    apply(&mut index, &some);
+    for (path, data) in files {
+        assert_eq!(cloud.read(&index, path), data, "{path}");
+    }
+    assert!(index.asset(old).unwrap().live > 0);
 }
 
 #[test]

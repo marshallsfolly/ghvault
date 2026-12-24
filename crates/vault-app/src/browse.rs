@@ -2,7 +2,7 @@
 //! and the map of assets.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -23,8 +23,10 @@ const MAX_CELLS: usize = 144;
 pub struct Row {
     pub path: String,
     pub folder: bool,
-    /// For a folder, of everything inside it.
+    /// Bytes stored. For a folder, of everything inside it.
     pub size: u64,
+    /// Size of the whole file, if only part of it is stored.
+    pub unfinished: Option<u64>,
     pub files: usize,
     /// When it, or the newest thing inside it, was stored.
     pub added: i64,
@@ -40,7 +42,7 @@ pub fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn parent(path: &str) -> &str {
+pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
@@ -64,7 +66,11 @@ pub struct Browser {
     folder: String,
     query: String,
     rows: Vec<Row>,
-    selected: Option<usize>,
+    selected: BTreeSet<usize>,
+    /// The row that was picked last, where the keyboard carries on.
+    cursor: Option<usize>,
+    /// The other end of a range.
+    anchor: usize,
     /// Assets in the order they were stored, so that a file's are together.
     assets: Vec<ObjectId>,
 }
@@ -97,31 +103,90 @@ impl Browser {
         &self.rows
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
     }
 
-    pub fn selection(&self) -> Option<&Row> {
-        self.rows.get(self.selected?)
+    pub fn is_selected(&self, row: usize) -> bool {
+        self.selected.contains(&row)
     }
 
+    /// What is selected, leaving out anything inside another selected folder.
+    pub fn chosen(&self) -> Vec<&Row> {
+        let rows: Vec<&Row> = self.selected.iter().map(|i| &self.rows[*i]).collect();
+        let folders: HashSet<&str> = rows
+            .iter()
+            .filter(|r| r.folder)
+            .map(|r| r.path.as_str())
+            .collect();
+        let is_inside = |row: &&Row| {
+            let slashes = row.path.match_indices('/');
+            slashes
+                .map(|(i, _)| &row.path[..i])
+                .any(|f| folders.contains(f))
+        };
+        rows.into_iter().filter(|r| !is_inside(r)).collect()
+    }
+
+    pub fn chosen_paths(&self) -> Vec<String> {
+        self.chosen().iter().map(|r| r.path.clone()).collect()
+    }
+
+    /// Selects only this row.
     pub fn select(&mut self, row: usize) {
-        self.selected = (row < self.rows.len()).then_some(row);
+        self.clear();
+        self.toggle(row);
     }
 
-    /// Goes to the folder an entry is in, and selects it.
-    pub fn reveal(&mut self, path: &str) {
-        self.query.clear();
-        self.folder = parent(path).to_owned();
-        self.selected = None;
-        self.list();
-        self.selected = self.rows.iter().position(|r| r.path == path);
+    /// Adds a row to the selection, or takes it out.
+    pub fn toggle(&mut self, row: usize) {
+        if row < self.rows.len() {
+            if !self.selected.remove(&row) {
+                self.selected.insert(row);
+            }
+            self.cursor = Some(row);
+            self.anchor = row;
+        }
+    }
+
+    /// Selects everything from the last row picked to this one.
+    pub fn extend(&mut self, row: usize) {
+        if self.cursor.is_none() {
+            return self.select(row);
+        }
+        if row < self.rows.len() {
+            self.selected = (self.anchor.min(row)..=self.anchor.max(row)).collect();
+            self.cursor = Some(row);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = (0..self.rows.len()).collect();
+        self.cursor = self.rows.len().checked_sub(1);
+        self.anchor = 0;
+    }
+
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = 0;
+    }
+
+    /// Goes to the folder that some entries are in, and selects them.
+    pub fn reveal(&mut self, paths: &[String]) {
+        let Some(first) = paths.first() else { return };
+        self.open(parent(first));
+        for path in paths {
+            if let Some(row) = self.rows.iter().position(|r| r.path == *path) {
+                self.toggle(row);
+            }
+        }
     }
 
     pub fn open(&mut self, folder: &str) {
         self.folder = folder.to_owned();
         self.query.clear();
-        self.selected = None;
+        self.clear();
         self.list();
     }
 
@@ -129,23 +194,27 @@ impl Browser {
     pub fn up(&mut self) {
         let from = self.folder.clone();
         if !from.is_empty() {
-            self.reveal(&from);
+            self.reveal(&[from]);
         }
     }
 
     /// Looks for a name anywhere below the current folder.
     pub fn search(&mut self, query: &str) {
         self.query = query.trim().to_owned();
-        self.selected = None;
+        self.clear();
         self.list();
     }
 
     fn is_folder(&self, path: &str) -> bool {
-        !matches!(self.index.get(path), Some(Entry::File(_))) && self.index.is_used(path)
+        matches!(self.index.get(path), None | Some(Entry::Folder)) && self.index.is_used(path)
     }
 
     fn list(&mut self) {
-        let selected = self.selection().map(|r| r.path.clone());
+        let selected: HashSet<String> = self
+            .selected
+            .iter()
+            .map(|i| self.rows[*i].path.clone())
+            .collect();
         let skip = match self.folder.len() {
             0 => 0,
             len => len + 1,
@@ -162,14 +231,25 @@ impl Browser {
                         path: shown.to_owned(),
                         folder: true,
                         size: 0,
+                        unfinished: None,
                         files: 0,
                         added: i64::MIN,
                     });
-                    if let Entry::File(file) = entry {
+                    let (size, added) = match entry {
+                        Entry::Folder => (0, i64::MIN),
+                        Entry::File(file) => (file.size, file.added),
+                        Entry::Partial(partial) => (partial.stored(), partial.added),
+                    };
+                    row.size += size;
+                    row.added = row.added.max(added);
+                    if *entry != Entry::Folder {
                         row.folder = end < path.len();
-                        row.size += file.size;
                         row.files += 1;
-                        row.added = row.added.max(file.added);
+                    }
+                    if let Entry::Partial(partial) = entry
+                        && !row.folder
+                    {
+                        row.unfinished = Some(partial.size);
                     }
                 }
                 if query.is_empty() {
@@ -183,18 +263,55 @@ impl Browser {
         if !query.is_empty() {
             self.rows.truncate(MAX_MATCHES);
         }
-        self.selected = selected.and_then(|path| self.rows.iter().position(|r| r.path == path));
+        let rows = self.rows.iter().enumerate();
+        let still = rows.filter(|(_, r)| selected.contains(&r.path));
+        self.selected = still.map(|(i, _)| i).collect();
+        self.cursor = self.selected.last().copied();
+        self.anchor = self.cursor.unwrap_or(0);
     }
 
-    /// The assets that hold a file, or everything in a folder.
-    pub fn assets_of(&self, path: &str) -> HashSet<ObjectId> {
+    /// Folders directly inside `folder`, other than those in `without`.
+    pub fn folders_in(&self, folder: &str, without: &[String]) -> Vec<String> {
+        let mut inner = Self {
+            index: self.index.clone(),
+            ..Self::default()
+        };
+        inner.open(folder);
+        let rows = inner.rows.into_iter().filter(|r| r.folder);
+        let folders = rows.map(|r| r.path);
+        folders.filter(|p| !without.contains(p)).collect()
+    }
+
+    fn entries_of(&self, path: &str) -> impl Iterator<Item = &Entry> {
         let own = self.index.get(path);
-        let entries = self.index.under(path).map(|(_, entry)| entry);
-        let files = own.into_iter().chain(entries).filter_map(|e| match e {
-            Entry::File(file) => Some(file),
-            Entry::Folder => None,
-        });
-        files.flat_map(|f| &f.extents).map(|e| e.asset).collect()
+        own.into_iter()
+            .chain(self.index.under(path).map(|(_, entry)| entry))
+    }
+
+    /// The assets that hold the selection.
+    pub fn chosen_assets(&self) -> HashSet<ObjectId> {
+        let chosen = self.chosen();
+        let entries = chosen.iter().flat_map(|r| self.entries_of(&r.path));
+        entries.flat_map(Entry::extents).map(|e| e.asset).collect()
+    }
+
+    /// Bytes on GitHub that removing the selection frees at once, and bytes
+    /// that stay behind in assets shared with other files.
+    pub fn freed_by_removing(&self) -> (u64, u64) {
+        let mut used: HashMap<ObjectId, u64> = HashMap::new();
+        for row in self.chosen() {
+            for extent in self.entries_of(&row.path).flat_map(Entry::extents) {
+                *used.entry(extent.asset).or_default() += extent.len;
+            }
+        }
+        let (mut now, mut later) = (0, 0);
+        for (id, bytes) in used {
+            match self.index.asset(id) {
+                Some(asset) if asset.live == bytes => now += asset.len,
+                _ => later += bytes,
+            }
+        }
+        (now, later)
     }
 
     /// Bytes stored on GitHub, including space left by removed files.
@@ -205,9 +322,9 @@ impl Browser {
     /// The map, with the selection lit. While uploading, `arriving` holds how
     /// much of each new asset is done, and those are lit instead.
     pub fn map(&self, arriving: Option<&[f32]>) -> Map {
-        let lit = match (arriving, self.selection()) {
-            (None, Some(row)) => self.assets_of(&row.path),
-            _ => HashSet::new(),
+        let lit = match arriving {
+            None => self.chosen_assets(),
+            Some(_) => HashSet::new(),
         };
         let here = self.assets.iter().map(|id| {
             let live = self.index.asset(*id).map_or(0, |a| a.live);
@@ -247,12 +364,13 @@ fn in_order(index: &Index) -> Vec<ObjectId> {
     let mut files: Vec<_> = index
         .entries()
         .filter_map(|(path, entry)| match entry {
-            Entry::File(file) => Some((file.added, path, file)),
             Entry::Folder => None,
+            Entry::File(file) => Some((file.added, path, entry)),
+            Entry::Partial(partial) => Some((partial.added, path, entry)),
         })
         .collect();
     files.sort_by_key(|(added, path, _)| (*added, *path));
-    let used = files.iter().flat_map(|(_, _, f)| &f.extents);
+    let used = files.iter().flat_map(|(_, _, entry)| entry.extents());
     let all = used
         .map(|e| e.asset)
         .chain(index.assets().map(|(id, _)| id));
@@ -318,7 +436,7 @@ mod tests {
         browser.open("Trip/2");
         browser.up();
         assert_eq!(browser.folder(), "Trip");
-        assert_eq!(browser.selection().unwrap().path, "Trip/2");
+        assert_eq!(browser.chosen_paths(), ["Trip/2"]);
 
         // The folder disappears while it is open.
         browser.set_index(index(&["a.txt"]));
@@ -342,6 +460,35 @@ mod tests {
     }
 
     #[test]
+    fn several_rows_can_be_selected() {
+        let mut browser = Browser::default();
+        browser.set_index(index(&["a", "b", "c", "d/a", "d/e"]));
+        browser.select(1);
+        browser.extend(3);
+        assert_eq!(browser.chosen_paths(), ["a", "b", "c"]);
+        browser.extend(0);
+        assert_eq!(browser.chosen_paths(), ["d", "a"]);
+        browser.toggle(3);
+        browser.toggle(0);
+        assert_eq!(browser.chosen_paths(), ["a", "c"]);
+        // It follows the entries when the list changes.
+        browser.set_index(index(&["0", "a", "b", "c"]));
+        assert_eq!(browser.chosen_paths(), ["a", "c"]);
+        browser.select_all();
+        assert_eq!(browser.chosen().len(), 4);
+
+        // Something inside a selected folder is not counted twice.
+        browser.set_index(index(&["d/a", "d/e"]));
+        browser.search("d");
+        browser.select_all();
+        browser.search("");
+        browser.select(0);
+        assert_eq!(browser.freed_by_removing(), (8192, 0));
+        assert_eq!(browser.folders_in("", &[]), ["d"]);
+        assert!(browser.folders_in("", &["d".into()]).is_empty());
+    }
+
+    #[test]
     fn the_map_lights_what_is_selected() {
         let mut browser = Browser::default();
         browser.set_index(index(&["a", "t/b", "t/c", "d"]));
@@ -350,7 +497,7 @@ mod tests {
             cells.filter(|(_, c)| c.lit).map(|(i, _)| i).collect()
         };
         assert_eq!(lit(&browser.map(None)), [0; 0]);
-        browser.reveal("t");
+        browser.reveal(&["t".into()]);
         let map = browser.map(None);
         assert_eq!(
             lit(&map),

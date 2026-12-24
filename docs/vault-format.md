@@ -1,8 +1,7 @@
 # GHVault format, version 1
 
-Status: **draft**. `vault-core` implements everything here except thumbnails,
-compaction, offering to clean up unreferenced assets, and recovering from the
-`index` release if the git branch is lost.
+Status: **draft**. `vault-core` implements everything here except thumbnails
+and recovering from the `index` release if the git branch is lost.
 
 ## Goals
 
@@ -106,8 +105,15 @@ changes until the end.
 
 - **Prefix:** sequence number, id of the previous segment, whether this starts a
   snapshot, and whether the next segment belongs to the same save.
-- **Changes:** add asset, drop asset, put entry, remove entry, and move a file or
-  folder. Paths are UTF-8 with `/` between parts; empty, `.` and `..` parts are
+- **Changes:** add asset, drop asset, put entry, remove entry, move a file or
+  folder, and repoint. Repoint says which bytes of an asset were copied to
+  another one, without naming files. Every extent copied in full follows; others
+  stay where they are.
+- **Entries:** a folder, a file, or an unfinished file. An unfinished file has
+  the size and modification time of the whole file, and the pieces stored so
+  far with their place in it.
+- New kinds of entry or change are only ever added after the existing ones, so
+  older vaults keep opening. Paths are UTF-8 with `/` between parts; empty, `.` and `..` parts are
   refused, so a restore cannot write outside its folder.
 
 Loading starts at the newest snapshot and requires an unbroken chain that
@@ -122,6 +128,7 @@ When another computer saved first, our changes are adapted to its index:
 - A file they changed is not removed by us.
 - Files they added to a folder we renamed move with it.
 - If both renamed the same thing, theirs stands.
+- If both compacted the same asset, one copy is used and the other is waste.
 
 ### Local copy
 
@@ -148,8 +155,8 @@ main defence.
   batch is uploading wait and join the next one.
 - A batch fills each asset before starting another. Only its last asset may be
   part-filled.
-- The index is committed once per batch, not per file. Batches over 16 assets
-  also commit every 16 assets, so a crash loses little progress.
+- The index is committed once per batch, not per file. Larger batches also commit
+  every 16 assets or every 2 GB, so a crash loses little progress.
 - The app limits itself to 60 content-creating requests a minute and 400 an
   hour, leaving room for the user's other GitHub activity.
 - On a rate-limit response it waits as long as GitHub asks, or at least one
@@ -181,7 +188,14 @@ that were uploaded but could not be added to the index are kept for the next
 save while the app is running.
 
 A failure before step 3 leaves unreferenced assets but never a broken file.
-Unreferenced assets older than 7 days are offered for clean-up.
+Compacting deletes unreferenced assets that are more than a day older than the
+newest upload, by GitHub's clock. Before saving an upload that finished over 12
+hours ago, such as after the computer slept, the app checks that its assets are
+still there.
+
+A large file whose upload stops is saved as unfinished. Adding the same file
+again, with the same path, size and modification time, uploads only what is
+missing.
 
 A file's size and modification time are noted when the batch is planned and
 checked again after each part is read. If they differ, or the file cannot be
@@ -190,10 +204,18 @@ reported as failed. Other files in the asset are unaffected.
 
 ## Deleting and compacting
 
-Deleting a file removes it from the index. Its bytes stay in the asset until
-compaction, which streams live data from part-used assets into new ones,
-commits the index, and only then deletes the old assets. Git history keeps old
-index segments in encrypted form.
+Deleting is permanent. The files are removed from the index first, and then
+assets that nothing else uses are deleted from GitHub. In a shared asset, the
+bytes stay until compaction. Git history keeps old index segments in encrypted
+form.
+
+Assets cannot be edited, so compaction streams live data from part-used assets
+into new ones, freshly encrypted, without writing it to disk. It commits the
+index, and only then deletes the old assets, so stopping at any point loses
+nothing. Data that cannot be read keeps its old asset.
+
+An asset is rebuilt if at least a fifth of it would be saved. Assets less than
+half full are also merged, if that leaves fewer.
 
 ## Decided for version 1
 

@@ -1,7 +1,7 @@
 import { AboutSlint, ListView, ScrollView } from "std-widgets.slint";
 import { App, Cell, Confirm, Files, Local, Place, Row, Stage, Transfer } from "app.slint";
 import { Theme } from "theme.slint";
-import { Body, Button, ButtonKind, Note, Title } from "controls.slint";
+import { Body, Button, ButtonKind, Field, Note, Title } from "controls.slint";
 
 component Icon inherits Rectangle {
     in property <bool> folder;
@@ -109,6 +109,56 @@ component SearchBox inherits Rectangle {
     }
 }
 
+// A name being changed in place.
+component NameInput inherits Rectangle {
+    in property <string> name;
+    property <bool> was-focused;
+
+    height: 36px;
+    border-radius: 6px;
+    border-width: 2px;
+    border-color: Theme.accent;
+    background: Theme.background;
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        accessible-role: text-input;
+        accessible-label: "New name";
+        text: root.name;
+        color: Theme.ink;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.on-accent;
+        font-weight: 500;
+        vertical-alignment: center;
+        single-line: true;
+        accepted => {
+            Files.rename(self.text);
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                Files.renaming = -1;
+                return accept;
+            }
+            return reject;
+        }
+        // Clicking elsewhere leaves the name as it was.
+        changed has-focus => {
+            if (self.has-focus) {
+                root.was-focused = true;
+            } else if (root.was-focused) {
+                Files.renaming = -1;
+            }
+        }
+    }
+
+    init => {
+        input.focus();
+        input.set-selection-offsets(0, Files.stem);
+    }
+}
+
 component ColumnName inherits Text {
     color: Theme.muted;
     font-size: 13px;
@@ -117,28 +167,41 @@ component ColumnName inherits Text {
 
 component FileRow inherits Rectangle {
     in property <Row> entry;
-    in property <bool> selected;
+    in property <bool> renaming;
+    // The keyboard is here.
+    in property <bool> current;
     in property <bool> with-date: true;
     in property <bool> can-check;
-    callback clicked();
+    callback clicked(toggle: bool, extend: bool);
     callback double-clicked();
     callback toggled();
 
     height: 48px;
     border-radius: Theme.radius;
-    background: root.selected || entry.checked ? Theme.selected
+    background: entry.checked ? Theme.selected
         : touch.has-hover ? Theme.side : transparent;
     accessible-role: list-item;
     accessible-label: entry.name + (entry.folder ? ", folder" : "") + ", " + entry.size;
-    accessible-item-selected: root.selected || entry.checked;
+    accessible-item-selected: entry.checked;
     accessible-action-default => {
-        root.clicked();
+        root.clicked(false, false);
     }
+    border-width: root.current ? 1px : 0px;
+    border-color: Theme.accent;
 
     touch := TouchArea {
+        property <bool> toggle;
+        property <bool> extend;
+
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                self.toggle = event.modifiers.control;
+                self.extend = event.modifiers.shift;
+            }
+        }
         clicked => {
-            root.clicked();
+            root.clicked(self.toggle, self.extend);
         }
         double-clicked => {
             root.double-clicked();
@@ -191,7 +254,7 @@ component FileRow inherits Rectangle {
 
             Icon {
                 folder: entry.folder;
-                tint: root.selected ? Theme.accent : Theme.muted;
+                tint: entry.checked ? Theme.accent : Theme.muted;
             }
         }
 
@@ -199,14 +262,18 @@ component FileRow inherits Rectangle {
             alignment: center;
             horizontal-stretch: 1;
 
-            Text {
+            if root.renaming: NameInput {
+                name: entry.name;
+            }
+
+            if !root.renaming: Text {
                 text: entry.name;
                 color: Theme.ink;
                 font-weight: 500;
                 overflow: elide;
             }
 
-            if entry.place != "": Text {
+            if entry.place != "" && !root.renaming: Text {
                 text: entry.place;
                 color: Theme.muted;
                 font-size: 12px;
@@ -269,6 +336,8 @@ component ColumnNames inherits VerticalLayout {
 }
 
 component FileList inherits FocusScope {
+    property <bool> can-change: Files.chosen > 0 && Files.working == ""
+        && Transfer.stage != Stage.running;
     in property <bool> with-date: true;
 
     function reveal(row: int) {
@@ -283,40 +352,65 @@ component FileList inherits FocusScope {
 
     key-pressed(event) => {
         if (event.text == Key.DownArrow) {
-            Files.select(min(Files.selected + 1, Files.rows.length - 1));
+            Files.select(min(Files.cursor + 1, Files.rows.length - 1), false, event.modifiers.shift);
             return accept;
         }
         if (event.text == Key.UpArrow) {
-            Files.select(max(Files.selected - 1, 0));
+            Files.select(max(Files.cursor - 1, 0), false, event.modifiers.shift);
             return accept;
         }
-        if (event.text == Key.Return && Files.selected >= 0) {
-            Files.open(Files.selected);
+        if (event.text == Key.Return && Files.chosen == 1) {
+            Files.open(Files.cursor);
             return accept;
         }
         if (event.text == Key.Backspace) {
             Files.up();
             return accept;
         }
+        if (event.text == Key.Escape) {
+            Files.clear();
+            return accept;
+        }
+        if (event.text == "a" && event.modifiers.control) {
+            Files.select-all();
+            return accept;
+        }
+        if (event.text == Key.Delete && root.can-change) {
+            Files.remove();
+            return accept;
+        }
+        if (event.text == Key.F2 && root.can-change) {
+            Files.start-rename();
+            return accept;
+        }
         return reject;
     }
 
     list := ListView {
-        property <int> selected: Files.selected;
+        property <int> cursor: Files.cursor;
         property <length> shown: self.visible-height;
-        changed selected => {
-            root.reveal(self.selected);
+        changed cursor => {
+            root.reveal(self.cursor);
         }
         changed shown => {
-            root.reveal(self.selected);
+            root.reveal(self.cursor);
+        }
+
+        // The input is gone, so the keyboard goes back to the list.
+        property <int> renaming: Files.renaming;
+        changed renaming => {
+            if (self.renaming < 0) {
+                root.focus();
+            }
         }
 
         for row[i] in Files.rows: FileRow {
             entry: row;
-            selected: Files.selected == i;
+            renaming: Files.renaming == i;
+            current: Files.chosen > 1 && Files.cursor == i;
             with-date: root.with-date;
-            clicked => {
-                Files.select(i);
+            clicked(toggle, extend) => {
+                Files.select(i, toggle, extend);
                 root.focus();
             }
             double-clicked => {
@@ -449,15 +543,21 @@ component TransferPanel inherits VerticalLayout {
 }
 
 component SelectionPanel inherits VerticalLayout {
+    property <bool> can-change: Files.working == "";
+
     vertical-stretch: 0;
     alignment: start;
     spacing: 6px;
 
-    if Files.selected < 0 && !Files.empty: Note {
+    if Files.chosen == 0 && Files.working != "": Note {
+        text: Files.working;
+    }
+
+    if Files.chosen == 0 && Files.working == "" && !Files.empty: Note {
         text: "Select a file or folder to see where it is stored.";
     }
 
-    if Files.selected >= 0: Text {
+    if Files.chosen > 0: Text {
         text: Files.chosen-name;
         color: Theme.ink;
         font-size: 20px;
@@ -468,13 +568,13 @@ component SelectionPanel inherits VerticalLayout {
         overflow: elide;
     }
 
-    if Files.selected >= 0: Text {
-        text: Files.chosen-info;
+    if Files.chosen > 0: Text {
+        text: Files.working != "" ? Files.working : Files.chosen-info;
         color: Theme.muted;
         wrap: word-wrap;
     }
 
-    if Files.selected >= 0: HorizontalLayout {
+    if Files.chosen > 0: HorizontalLayout {
         padding-top: 10px;
         spacing: 8px;
 
@@ -482,6 +582,7 @@ component SelectionPanel inherits VerticalLayout {
             height: 44px;
             horizontal-stretch: 1;
             text: "Download";
+            enabled: root.can-change && Files.can-download;
             clicked => {
                 Files.download();
             }
@@ -493,7 +594,66 @@ component SelectionPanel inherits VerticalLayout {
             text: "Open";
             kind: ButtonKind.outline;
             clicked => {
-                Files.open(Files.selected);
+                Files.open(Files.cursor);
+            }
+        }
+    }
+
+    if Files.chosen > 0: HorizontalLayout {
+        alignment: start;
+        spacing: 24px;
+
+        if Files.chosen == 1: Button {
+            height: 40px;
+            text: "Rename";
+            kind: ButtonKind.quiet;
+            enabled: root.can-change;
+            clicked => {
+                Files.start-rename();
+            }
+        }
+
+        Button {
+            height: 40px;
+            text: "Move";
+            kind: ButtonKind.quiet;
+            enabled: root.can-change;
+            clicked => {
+                Files.move();
+            }
+        }
+
+        Button {
+            height: 40px;
+            text: "Delete";
+            kind: ButtonKind.quiet;
+            enabled: root.can-change;
+            clicked => {
+                Files.remove();
+            }
+        }
+    }
+
+    if Files.chosen == 0 && Files.waste != "": VerticalLayout {
+        padding-top: 14px;
+        spacing: 10px;
+
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+
+        Note {
+            text: Files.waste;
+        }
+
+        Button {
+            height: 44px;
+            text: "Compact vault";
+            kind: ButtonKind.outline;
+            enabled: root.can-change;
+            clicked => {
+                Files.compact();
             }
         }
     }
@@ -664,7 +824,7 @@ export component BrowsePage inherits Rectangle {
                     height: 44px;
                     text: "Add files";
                     horizontal-stretch: 0;
-                    enabled: Transfer.stage != Stage.running;
+                    enabled: Transfer.stage != Stage.running && Files.working == "";
                     clicked => {
                         Files.add();
                     }
@@ -762,7 +922,7 @@ export component LocalPage inherits Rectangle {
 
                 Text {
                     height: 40px;
-                    text: "This computer";
+                    text: Local.heading;
                     color: Theme.ink;
                     font-size: 16px;
                     font-weight: 600;
@@ -853,7 +1013,8 @@ export component LocalPage inherits Rectangle {
                 }
             }
 
-            ColumnNames {
+            // Folders alone have nothing to put in the columns.
+            if !Local.saving: ColumnNames {
                 with-date: !root.compact;
                 date-name: "Changed";
             }
@@ -875,7 +1036,7 @@ export component LocalPage inherits Rectangle {
                     entry: row;
                     can-check: !Local.saving;
                     with-date: !root.compact;
-                    clicked => {
+                    clicked(toggle, extend) => {
                         if (row.folder) {
                             Local.open(i);
                         } else {
@@ -888,8 +1049,50 @@ export component LocalPage inherits Rectangle {
                 }
             }
 
+            if Local.naming: HorizontalLayout {
+                vertical-stretch: 0;
+                height: self.preferred-height;
+                spacing: 12px;
+
+                new-name := Field {
+                    label: "Name of the new folder";
+                    hidden: false;
+                    horizontal-stretch: 1;
+                    accepted => {
+                        Local.create(self.text);
+                    }
+                    init => {
+                        self.focus();
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+
+                    Button {
+                        width: self.preferred-width;
+                        height: 48px;
+                        text: "Create";
+                        enabled: new-name.text != "";
+                        clicked => {
+                            Local.create(new-name.text);
+                        }
+                    }
+                }
+            }
+
             HorizontalLayout {
                 spacing: 12px;
+
+                if Local.saving && !Local.naming: Button {
+                    text: "New folder";
+                    horizontal-stretch: 0;
+                    kind: ButtonKind.outline;
+                    clicked => {
+                        Local.naming = true;
+                    }
+                }
 
                 Note {
                     text: Local.hint;
@@ -998,15 +1201,24 @@ export component ConfirmPage inherits Rectangle {
 
             if Confirm.action != "": start := Button {
                 text: Confirm.action;
+                kind: Confirm.danger ? ButtonKind.danger : ButtonKind.primary;
                 clicked => {
                     Confirm.start();
                 }
                 init => {
-                    self.focus();
+                    // Pressing Enter by habit must not delete anything.
+                    if (!Confirm.danger) {
+                        self.focus();
+                    }
                 }
             }
 
             Button {
+                init => {
+                    if (Confirm.danger) {
+                        self.focus();
+                    }
+                }
                 text: Confirm.action == "" && !Confirm.scanning ? "Close" : "Cancel";
                 kind: ButtonKind.outline;
                 clicked => {

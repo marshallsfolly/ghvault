@@ -11,14 +11,14 @@ use std::{
     path::PathBuf,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     Error, Result,
-    index::{Change, Entry, Extent, File, check_path},
+    index::{Change, Entry, Extent, File, Partial, Piece, check_path},
     keys::MasterKey,
     layout,
     object::{Kind, ObjectId, Sealer},
@@ -78,14 +78,34 @@ pub struct Failure {
 
 const CHANGED: &str = "the file changed while it was being read";
 
+/// A file to store.
+pub struct Queued {
+    pub path: String,
+    pub source: Box<dyn Source>,
+    /// What the vault already has of it.
+    pub have: Option<Partial>,
+}
+
 struct Item {
     path: String,
     source: Box<dyn Source>,
     stamp: Stamp,
-    /// Where it sits in the batch's bytes, counted across all assets.
-    span: Range<u64>,
+    have: Option<Partial>,
+    /// Which of the batch's parts belong to it.
+    parts: Range<usize>,
     failed: OnceLock<String>,
     reported: AtomicBool,
+    /// Pieces stored when it was last reported as unfinished.
+    noted: AtomicUsize,
+}
+
+/// A run of bytes from one file.
+struct Part {
+    item: usize,
+    /// Where it starts in the file.
+    start: u64,
+    /// Where it sits in the batch's bytes, counted across all assets.
+    span: Range<u64>,
 }
 
 #[derive(Default)]
@@ -99,6 +119,7 @@ struct Slot {
 /// Can be shared between threads that each upload a different asset.
 pub struct Batch {
     items: Vec<Item>,
+    parts: Vec<Part>,
     rejected: Vec<Failure>,
     /// Plaintext bytes per asset, except perhaps the last.
     capacity: u64,
@@ -110,35 +131,70 @@ impl Batch {
     /// `max_blocks` is the most 1 MiB blocks to put in an asset, at most
     /// [`layout::MAX_BLOCKS`].
     pub fn new(files: Vec<(String, Box<dyn Source>)>, max_blocks: u64) -> Self {
+        let queued = files.into_iter().map(|(path, source)| Queued {
+            path,
+            source,
+            have: None,
+        });
+        Self::resuming(queued.collect(), max_blocks)
+    }
+
+    /// Like [`Batch::new`], leaving out what the vault has of unfinished files.
+    pub fn resuming(files: Vec<Queued>, max_blocks: u64) -> Self {
         let capacity = max_blocks.clamp(1, layout::MAX_BLOCKS) * layout::BLOCK_DATA;
         let mut items = Vec::with_capacity(files.len());
+        let mut parts = Vec::with_capacity(files.len());
         let mut rejected = Vec::new();
-        let mut total = 0;
-        for (path, source) in files {
+        let mut total = 0u64;
+        for Queued { path, source, have } in files {
             let stamp = check_path(&path)
                 .and_then(|()| Ok(source.stamp()?))
-                .and_then(|s| Ok((s, s.size.checked_add(total).ok_or(Error::BadLength)?)));
-            match stamp {
-                Ok((stamp, end)) => {
-                    items.push(Item {
+                .and_then(|s| match s.size.checked_add(total) {
+                    Some(_) => Ok(s),
+                    None => Err(Error::BadLength),
+                });
+            let stamp = match stamp {
+                Ok(stamp) => stamp,
+                Err(e) => {
+                    rejected.push(Failure {
                         path,
-                        source,
-                        stamp,
-                        span: total..end,
-                        failed: OnceLock::new(),
-                        reported: AtomicBool::new(false),
+                        reason: e.to_string(),
                     });
-                    total = end;
+                    continue;
                 }
-                Err(e) => rejected.push(Failure {
-                    path,
-                    reason: e.to_string(),
-                }),
+            };
+            // Pieces of a different version are of no use.
+            let have = have.filter(|h| (h.size, h.modified) == (stamp.size, stamp.modified));
+            let missing = match &have {
+                Some(have) => have.missing(),
+                None if stamp.size == 0 => Vec::new(),
+                None => std::iter::once(0..stamp.size).collect(),
+            };
+            let first = parts.len();
+            for range in missing {
+                let end = total + (range.end - range.start);
+                parts.push(Part {
+                    item: items.len(),
+                    start: range.start,
+                    span: total..end,
+                });
+                total = end;
             }
+            items.push(Item {
+                path,
+                source,
+                stamp,
+                have,
+                parts: first..parts.len(),
+                failed: OnceLock::new(),
+                reported: AtomicBool::new(false),
+                noted: AtomicUsize::new(0),
+            });
         }
         let assets = total.div_ceil(capacity) as usize;
         Self {
             items,
+            parts,
             rejected,
             capacity,
             total,
@@ -146,11 +202,19 @@ impl Batch {
         }
     }
 
+    /// Unfinished files that this batch carries on with, as the vault has them.
+    pub fn resumed(&self) -> impl Iterator<Item = (&str, Entry)> {
+        self.items.iter().filter_map(|item| {
+            let have = item.have.clone()?;
+            Some((item.path.as_str(), Entry::Partial(have)))
+        })
+    }
+
     pub fn asset_count(&self) -> usize {
         self.slots.len()
     }
 
-    /// Plaintext bytes of all the files together.
+    /// Plaintext bytes to upload.
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -188,18 +252,18 @@ impl Batch {
         layout::padded_len(span.end - span.start).min(self.capacity)
     }
 
-    /// The first item with bytes at or after `position`.
-    fn item_at(&self, position: u64) -> usize {
-        self.items.partition_point(|i| i.span.end <= position)
+    /// The part that holds `position`.
+    fn part_at(&self, position: u64) -> usize {
+        self.parts.partition_point(|p| p.span.end <= position)
     }
 
     /// False if every file in this asset has failed, so it need not be sent.
     pub fn is_needed(&self, asset: usize) -> bool {
         let span = self.asset_span(asset);
-        self.items[self.item_at(span.start)..]
+        self.parts[self.part_at(span.start)..]
             .iter()
-            .take_while(|i| i.span.start < span.end)
-            .any(|i| i.failed.get().is_none() && !i.span.is_empty())
+            .take_while(|p| p.span.start < span.end)
+            .any(|p| self.items[p.item].failed.get().is_none())
     }
 
     /// Starts producing an asset. Each call gives it a new id, so call this
@@ -216,7 +280,7 @@ impl Batch {
             asset,
             sealer,
             header_sent: false,
-            item: self.item_at(span.start),
+            part: self.part_at(span.start),
             position: span.start,
             end: span.end,
             open: None,
@@ -249,20 +313,62 @@ impl Batch {
             if item.reported.load(Ordering::Relaxed) || item.failed.get().is_some() {
                 continue;
             }
-            if let Some(extents) = extents(&item.span, self.capacity, &self.slots) {
-                item.reported.store(true, Ordering::Relaxed);
-                changes.push(Change::Put {
-                    path: item.path.clone(),
-                    entry: Entry::File(File {
-                        size: item.stamp.size,
-                        modified: item.stamp.modified,
-                        added,
-                        extents,
-                    }),
-                });
+            let mut pieces = Vec::new();
+            let mut finished = true;
+            for part in &self.parts[item.parts.clone()] {
+                finished &= self.stored_pieces(part, &mut pieces);
             }
+            let stored = pieces.len();
+            pieces.extend(item.have.iter().flat_map(|h| h.pieces.iter().cloned()));
+            pieces.sort_by_key(|p| p.start);
+            let Stamp { size, modified } = item.stamp;
+            let entry = if finished {
+                item.reported.store(true, Ordering::Relaxed);
+                Entry::File(File {
+                    size,
+                    modified,
+                    added,
+                    extents: pieces.into_iter().map(|p| p.extent).collect(),
+                })
+            } else if item.noted.swap(stored, Ordering::Relaxed) < stored {
+                Entry::Partial(Partial {
+                    size,
+                    modified,
+                    added,
+                    pieces,
+                })
+            } else {
+                continue;
+            };
+            changes.push(Change::Put {
+                path: item.path.clone(),
+                entry,
+            });
         }
         changes
+    }
+
+    /// Adds the pieces of a part that are stored. Returns whether all are.
+    fn stored_pieces(&self, part: &Part, pieces: &mut Vec<Piece>) -> bool {
+        let mut all = true;
+        let mut position = part.span.start;
+        while position < part.span.end {
+            let asset = position / self.capacity;
+            let end = part.span.end.min((asset + 1) * self.capacity);
+            match self.slots[asset as usize].stored.get() {
+                Some(id) => pieces.push(Piece {
+                    start: part.start + (position - part.span.start),
+                    extent: Extent {
+                        asset: *id,
+                        offset: position % self.capacity,
+                        len: end - position,
+                    },
+                }),
+                None => all = false,
+            }
+            position = end;
+        }
+        all
     }
 
     pub fn failures(&self) -> Vec<Failure> {
@@ -274,23 +380,6 @@ impl Batch {
         });
         self.rejected.iter().cloned().chain(failed).collect()
     }
-}
-
-/// Where a file's bytes are, or `None` if some of them are not stored yet.
-fn extents(span: &Range<u64>, capacity: u64, slots: &[Slot]) -> Option<Vec<Extent>> {
-    let mut extents = Vec::new();
-    let mut position = span.start;
-    while position < span.end {
-        let asset = position / capacity;
-        let end = span.end.min((asset + 1) * capacity);
-        extents.push(Extent {
-            asset: *slots[asset as usize].stored.get()?,
-            offset: position % capacity,
-            len: end - position,
-        });
-        position = end;
-    }
-    Some(extents)
 }
 
 /// Proof that an asset was produced in full, for [`Batch::complete`].
@@ -306,7 +395,7 @@ pub struct AssetReader<'a> {
     asset: usize,
     sealer: Sealer,
     header_sent: bool,
-    item: usize,
+    part: usize,
     position: u64,
     end: u64,
     open: Option<Box<dyn ReadSeek>>,
@@ -355,24 +444,27 @@ impl AssetReader<'_> {
                 rest.fill(0);
                 break;
             }
-            let item = &self.batch.items[self.item];
-            let part_end = item.span.end.min(self.end);
+            let part_end = self.batch.parts[self.part].span.end.min(self.end);
             let len = (part_end - self.position).min(rest.len() as u64) as usize;
             let (now, later) = std::mem::take(&mut rest).split_at_mut(len);
             rest = later;
             self.fill(now);
             self.position += len as u64;
             if self.position == part_end {
-                self.finish_item();
+                self.finish_part();
             }
         }
         self.sealer.seal_next(chunk)?;
         Ok(true)
     }
 
+    fn item(&self) -> usize {
+        self.batch.parts[self.part].item
+    }
+
     fn item_failed(&self) -> bool {
-        self.batch.items[self.item].failed.get().is_some()
-            || self.failed.last().is_some_and(|(i, _)| *i == self.item)
+        self.batch.items[self.item()].failed.get().is_some()
+            || self.failed.last().is_some_and(|(i, _)| *i == self.item())
     }
 
     fn fill(&mut self, out: &mut [u8]) {
@@ -384,7 +476,7 @@ impl AssetReader<'_> {
                 io::ErrorKind::UnexpectedEof => CHANGED.to_owned(),
                 _ => e.to_string(),
             };
-            self.failed.push((self.item, reason));
+            self.failed.push((self.item(), reason));
         }
         if self.item_failed() {
             out.fill(0);
@@ -392,10 +484,11 @@ impl AssetReader<'_> {
     }
 
     fn read(&mut self, out: &mut [u8]) -> io::Result<()> {
-        let item = &self.batch.items[self.item];
         if self.open.is_none() {
-            let mut file = item.source.open()?;
-            file.seek(io::SeekFrom::Start(self.position - item.span.start))?;
+            let part = &self.batch.parts[self.part];
+            let mut file = self.batch.items[part.item].source.open()?;
+            let position = part.start + (self.position - part.span.start);
+            file.seek(io::SeekFrom::Start(position))?;
             self.open = Some(file);
         }
         match &mut self.open {
@@ -405,18 +498,19 @@ impl AssetReader<'_> {
     }
 
     /// Checks that the file is still the version the batch was planned with.
-    fn finish_item(&mut self) {
+    fn finish_part(&mut self) {
         self.open = None;
         if !self.item_failed() {
-            let item = &self.batch.items[self.item];
+            let item = &self.batch.items[self.item()];
             let reason = match item.source.stamp() {
                 Ok(stamp) if stamp == item.stamp => None,
                 Ok(_) => Some(CHANGED.to_owned()),
                 Err(e) => Some(e.to_string()),
             };
-            self.failed.extend(reason.map(|r| (self.item, r)));
+            let number = self.item();
+            self.failed.extend(reason.map(|r| (number, r)));
         }
-        self.item = self.batch.item_at(self.position);
+        self.part = self.batch.part_at(self.position);
     }
 
     /// Call once the server has confirmed the upload.

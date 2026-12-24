@@ -26,6 +26,7 @@ use vault_core::{
 };
 
 /// Time that only passes when something sleeps.
+#[derive(Default)]
 pub struct FakeClock(AtomicU64);
 
 impl Clock for FakeClock {
@@ -56,6 +57,8 @@ pub struct Asset {
     pub id: u64,
     pub name: String,
     pub bytes: Vec<u8>,
+    /// Milliseconds since 1970.
+    pub created: u64,
 }
 
 pub struct Release {
@@ -84,6 +87,7 @@ pub struct State {
     /// What the user lets the app reach.
     pub repositories: Vec<Value>,
     leaked_login: bool,
+    clock: Arc<FakeClock>,
     next_id: u64,
 }
 
@@ -181,7 +185,9 @@ impl GitHub {
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let clock = Arc::new(FakeClock(AtomicU64::new(1_800_000_000_000)));
         let state = Arc::new(Mutex::new(State {
+            clock: clock.clone(),
             access: 1,
             repositories: vec![repository("me/vault", true)],
             ..State::default()
@@ -193,11 +199,7 @@ impl GitHub {
                 std::thread::spawn(move || serve(&stream, &state, &base));
             }
         });
-        Self {
-            state,
-            clock: Arc::new(FakeClock(AtomicU64::new(1_800_000_000_000))),
-            base,
-        }
+        Self { state, clock, base }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -299,10 +301,30 @@ fn serve(stream: &TcpStream, state: &Mutex<State>, base: &str) -> Option<()> {
     }
 }
 
+fn iso(millis: u64) -> String {
+    let seconds = millis / 1000;
+    let is_leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let (mut day, mut year, mut month) = (seconds / 86400, 1970, 0);
+    while day >= 365 + u64::from(is_leap(year)) {
+        day -= 365 + u64::from(is_leap(year));
+        year += 1;
+    }
+    let mut months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    months[1] += u64::from(is_leap(year));
+    while day >= months[month] {
+        day -= months[month];
+        month += 1;
+    }
+    let (hour, minute) = (seconds / 3600 % 24, seconds / 60 % 60);
+    let (month, day, second) = (month + 1, day + 1, seconds % 60);
+    format!("{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 fn asset_json(asset: &Asset) -> Value {
     json!({
         "id": asset.id, "name": asset.name, "size": asset.bytes.len(),
         "state": "uploaded", "digest": format!("sha256:{}", sha(&asset.bytes)),
+        "created_at": iso(asset.created),
     })
 }
 
@@ -396,6 +418,7 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
             id,
             name,
             bytes: request.body.clone(),
+            created: state.clock.now(),
         };
         let described = asset_json(&asset);
         release.assets.push(asset);

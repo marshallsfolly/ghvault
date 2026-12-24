@@ -43,6 +43,11 @@ impl MasterKey {
     pub(crate) fn generate() -> Result<Self> {
         random_key().map(Self)
     }
+
+    /// For another thread. The copy is wiped too.
+    pub(crate) fn copy(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
 
 /// Digits and capitals without I, L, O and U, which are easily confused.
