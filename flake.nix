@@ -17,8 +17,61 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
+      # Loaded at run time to open a window. Drawing needs no libraries.
+      runtimeLibsFor =
+        pkgs: with pkgs; [
+          fontconfig
+          libxkbcommon
+          wayland
+          libx11
+          libxcursor
+          libxi
+          libxcb
+        ];
     in
     {
+      packages = eachSystem (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          inherit (pkgs) lib;
+        in
+        {
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "ghvault";
+            version = (lib.importTOML ./Cargo.toml).workspace.package.version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+                ./packaging/linux/ghvault.desktop
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [ "--package=vault-app" ];
+            # The tests take a while, and are run before each commit.
+            doCheck = false;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = runtimeLibsFor pkgs;
+            postInstall = ''
+              install -Dm644 packaging/linux/ghvault.desktop -t $out/share/applications
+            '';
+            # Unlike LD_LIBRARY_PATH, this does not reach programs it opens.
+            postFixup = ''
+              patchelf --add-rpath ${lib.makeLibraryPath (runtimeLibsFor pkgs)} $out/bin/ghvault
+            '';
+            meta = {
+              description = "Encrypted cold storage in your own private GitHub repository";
+              homepage = "https://github.com/marshallsfolly/ghvault";
+              mainProgram = "ghvault";
+              platforms = lib.platforms.linux;
+            };
+          };
+        }
+      );
+
       devShells = eachSystem (
         system:
         let
@@ -26,16 +79,7 @@
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
           };
-          # Loaded at run time to open a window. Drawing needs no libraries.
-          runtimeLibs = with pkgs; [
-            fontconfig
-            libxkbcommon
-            wayland
-            xorg.libX11
-            xorg.libXcursor
-            xorg.libXi
-            xorg.libxcb
-          ];
+          runtimeLibs = runtimeLibsFor pkgs;
           windows = pkgs.pkgsCross.mingw-msvcrt-x86_64;
           windowsTool = name: "${windows.stdenv.cc}/bin/${windows.stdenv.cc.targetPrefix}${name}";
           # The part of an AppImage that starts it. It is a static program.
@@ -69,7 +113,7 @@
 
             # For packaging/appimage.sh.
             APPIMAGE_RUNTIME = appimageRuntime.${system};
-            X11_LOCALES = "${pkgs.xorg.libX11}/share/X11/locale";
+            X11_LOCALES = "${pkgs.libx11}/share/X11/locale";
 
             # For packaging/windows.sh. As variables, so that the Windows
             # compiler does not take the place of the usual one.
