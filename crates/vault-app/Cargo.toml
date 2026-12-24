@@ -1,0 +1,16 @@
+[package]
+name = "vault-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ghvault"
+path = "src/main.rs"
+
+[dependencies]
+slint = "1.19"
+
+[build-dependencies]
+slint-build = "1.19"

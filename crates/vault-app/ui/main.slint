@@ -1,0 +1,23 @@
+import { AboutSlint, Palette, VerticalBox } from "std-widgets.slint";
+
+// Placeholder window. The AboutSlint credit is required by Slint's
+// royalty-free licence and must stay reachable in the finished app.
+export component MainWindow inherits Window {
+    title: "GHVault";
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    background: Palette.background;
+
+    VerticalBox {
+        alignment: center;
+
+        Text {
+            text: "GHVault";
+            font-size: 44px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+
+        AboutSlint { }
+    }
+}

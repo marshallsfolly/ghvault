@@ -1,0 +1,150 @@
+# GHVault format, version 1
+
+Status: **draft for review**. Nothing implements this yet.
+
+## Goals
+
+- Someone holding the whole repository learns no file names, contents or exact
+  file sizes, and cannot alter anything unnoticed.
+- Uploads and downloads stream in fixed memory.
+- Any byte range can be read without downloading the asset around it.
+- The repository plus the passphrase (or recovery key) is enough to restore
+  everything on a new computer.
+
+GitHub can still see the number and size of assets, when they were uploaded,
+and which byte ranges are downloaded.
+
+## Where things live
+
+| Data | Location |
+|---|---|
+| Vault header | `vault.json` in the git tree |
+| Encrypted index | `index/` in the git tree, an `index` release, and a local copy |
+| Restore steps, nothing private | `README.md` in the git tree |
+| File contents and thumbnails | Release assets, up to 1,000 per release |
+
+The first commit creates `vault.json`, because a release needs a commit to
+attach to.
+
+## Keys
+
+1. A random 256-bit **master key** is made when the vault is created.
+2. **Passphrase:** Argon2id (64 MiB, 3 passes, 4 lanes, random 16-byte salt)
+   produces a key that encrypts the master key.
+3. **Recovery key:** a random 256-bit value shown once. HKDF-SHA256 turns it
+   into a second key that also encrypts the master key.
+4. `vault.json` holds both encrypted copies, the salt, the Argon2 settings and
+   the format version.
+5. Every asset and index segment has its own key:
+   `HKDF-SHA256(master key, salt = object id, info = "ghvault/v1/asset")`, or
+   `".../index"` for index segments.
+
+Changing the passphrase re-encrypts only the master key. An old copy of
+`vault.json` still opens with the old passphrase, so a leaked passphrase calls
+for a new vault.
+
+## Encrypted objects
+
+Assets and index segments share one layout:
+
+| Part | Bytes |
+|---|---|
+| Header: magic, version, kind, 16-byte random object id, zero padding | 64 |
+| Block 0, 1, 2, ...: up to 1 MiB of data plus a 16-byte tag | up to 1,048,592 each |
+
+- Cipher: XChaCha20-Poly1305. The nonce is the block number.
+- The authenticated extra data is the header, the block number and a "last
+  block" flag. This detects reordered, swapped and truncated blocks.
+- Only the last block may be short.
+- **An object id is never reused, including when an upload is retried.** A
+  retry gets a new id and therefore a new key. Otherwise a source file that
+  changed between attempts would encrypt different data with the same key and
+  nonce, which breaks the cipher.
+
+A full asset holds 2,047 blocks: 2,047 MiB of data in 2,146,467,888 bytes,
+about 1 MiB under GitHub's limit. Its asset name is its object id in hex.
+
+## Packing
+
+Files in a batch are joined end to end with no padding. A file is recorded as a
+list of extents: `(asset id, offset, length)`. A file may span assets, and an
+asset may hold many files. Thumbnails sit together at the end of the batch so a
+folder's thumbnails can be fetched with few requests.
+
+To read bytes from a file, find the extent, divide the offset by 1 MiB to get
+the block range, and send one HTTP range request for those blocks.
+
+## Index
+
+- Each batch adds one segment containing only its changes, compressed with zstd
+  and then encrypted.
+- When the segments outgrow the last full snapshot, a new snapshot replaces
+  them. Index upload cost therefore stays proportional to what changed.
+- A segment is at most 16 MiB. Larger changes use several.
+- Updating the branch is a non-forced ref update. If another computer committed
+  first, GitHub rejects it, and the app merges and tries again.
+- The app remembers the last commit it saw and refuses an index that does not
+  descend from it, which detects an old index being served.
+
+### Local copy
+
+Each computer keeps the same encrypted segments on disk, byte for byte as in
+the repository, and decrypts them into memory on unlock. File names are never
+written to disk unencrypted. If the local copy is missing or damaged, it is
+downloaded again. If the repository copy is lost, it can be restored from here.
+
+### Copy in the `index` release
+
+`vault.json` and every index segment are also uploaded to a dedicated release
+named `index`, so a deleted or overwritten branch does not lose the vault. Old
+segments are removed when a snapshot replaces them. User files are never stored
+in the git tree, because git history would keep them after deletion.
+
+## Batching and rate limits
+
+GitHub documents these limits per user: 5,000 requests an hour, and for requests
+that create content, 80 a minute and 500 an hour. Some endpoints may be lower.
+Every asset upload counts as one, whatever its size, so large assets are the
+main defence.
+
+- Everything waiting in the queue is packed into one batch. Files added while a
+  batch is uploading wait and join the next one.
+- A batch fills each asset before starting another. Only its last asset may be
+  part-filled.
+- The index is committed once per batch, not per file. Batches over 16 assets
+  also commit every 16 assets, so a crash loses little progress.
+- The app limits itself to 60 content-creating requests a minute and 400 an
+  hour, leaving room for the user's other GitHub activity.
+- On a rate-limit response it waits as long as GitHub asks, or at least one
+  minute, then backs off further on each repeat.
+- Signed download links are reused until they expire, so reading many ranges of
+  one asset does not cost an API request each time.
+
+At 400 an hour, full assets allow roughly 600 GiB an hour after index commits,
+which is far beyond most connections. Many tiny batches are the real risk.
+
+## Upload order
+
+1. Upload the assets, computing SHA-256 of the encrypted bytes on the way.
+2. Compare each result with the size and digest GitHub reports.
+3. Commit the index segment, then copy it to the `index` release.
+4. Only now show the files as stored.
+
+A failure before step 3 leaves unreferenced assets but never a broken file.
+Unreferenced assets older than 7 days are offered for clean-up.
+
+If a source file changes while it is being read, that file is marked failed and
+must be added again.
+
+## Deleting and compacting
+
+Deleting a file removes it from the index. Its bytes stay in the asset until
+compaction, which streams live data from part-used assets into new ones,
+commits the index, and only then deletes the old assets. Git history keeps old
+index segments in encrypted form.
+
+## Decided for version 1
+
+- Argon2id uses 64 MiB of memory during unlock.
+- Duplicate files are stored twice. Detecting them would mean hashing every file
+  before upload.

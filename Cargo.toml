@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/vault-core", "crates/vault-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
