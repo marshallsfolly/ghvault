@@ -18,6 +18,8 @@ use vault_core::{github::client::Client, login::LoginFile};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folders = Folders::standard().ok_or("this account has no home folder")?;
     let window = MainWindow::new()?;
+    // Lets Linux desktops tell whose window it is. Fails without a window.
+    slint::set_xdg_app_id("ghvault")?;
     let (commands, inbox) = mpsc::channel();
     commands.send(Command::Start)?;
 

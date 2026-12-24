@@ -1,0 +1,7 @@
+#!/bin/sh
+here=$(dirname "$(readlink -f "$0")")
+# How key combinations such as accents are typed.
+export XLOCALEDIR="$here/locale"
+[ -e /etc/fonts/fonts.conf ] || export FONTCONFIG_FILE="$here/fonts.conf"
+# Naming the libraries this way keeps them from programs the app opens.
+exec "$here/lib/@LOADER@" --library-path "$here/lib" --argv0 ghvault "$here/ghvault" "$@"

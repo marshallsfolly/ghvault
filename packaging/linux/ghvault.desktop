@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GHVault
+Comment=Encrypted cold storage in your own GitHub repository
+Exec=ghvault
+Icon=ghvault
+Categories=Utility;
+StartupWMClass=ghvault
