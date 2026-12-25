@@ -1,0 +1,95 @@
+# Builds everything on GitHub's machines. Pushing a tag such as v0.1.0 also
+# publishes it. Started by hand, it only builds and tries it.
+name: Release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { name: linux-app, script: packaging/appimage.sh }
+          - { name: windows-app, script: packaging/windows.sh }
+          - { name: cli, script: packaging/cli.sh }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      # v32.1.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      - run: nix develop -c ${{ matrix.script }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    # Builds for both kinds of Mac. Apple-chip machines are often all taken.
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.99.1 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+      - run: rustup run 1.99.1 packaging/macos.sh
+      - name: Try it
+        run: |
+          mkdir try && tar -xzf dist/ghvault-cli-*.tar.gz -C try
+          try/ghvault-cli --version
+          ditto -x -k dist/GHVault-*.zip try
+          try/GHVault.app/Contents/MacOS/ghvault & app=$!
+          sleep 15
+          kill $app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  try-windows:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - shell: pwsh
+        run: |
+          & (Get-Item ghvault-cli-*-windows.exe) --version
+          if ($LASTEXITCODE) { exit 1 }
+          $app = Start-Process (Get-Item GHVault-*.exe) -PassThru
+          Start-Sleep 15
+          $app.Refresh()
+          if ($app.HasExited) { "the app closed by itself: $($app.ExitCode)"; exit 1 }
+          "window: $($app.MainWindowTitle)"
+          Stop-Process $app
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [build, macos, try-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -qx "version = \"${TAG#v}\"" Cargo.toml
+          cd dist
+          sha256sum -- * >SHA256SUMS
+          gh release create "$TAG" --prerelease --verify-tag --title "GHVault ${TAG#v}" \
+            --notes-file ../packaging/release-notes.md -- *
