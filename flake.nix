@@ -35,10 +35,7 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           inherit (pkgs) lib;
-        in
-        {
-          default = pkgs.rustPlatform.buildRustPackage {
-            pname = "ghvault";
+          common = {
             version = (lib.importTOML ./Cargo.toml).workspace.package.version;
             src = lib.fileset.toSource {
               root = ./.;
@@ -50,11 +47,30 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [ "--package=vault-app" ];
             # Build the bundled AWS-LC and zstd, as everywhere else.
             dontCargoUseSystemLibs = true;
             # The tests take a while, and are run before each commit.
             doCheck = false;
+          };
+          meta = {
+            homepage = "https://github.com/marshallsfolly/ghvault";
+            platforms = lib.platforms.linux;
+          };
+        in
+        {
+          # For terminals and servers. Needs no graphics libraries.
+          cli = pkgs.rustPlatform.buildRustPackage (common // {
+            pname = "ghvault-cli";
+            cargoBuildFlags = [ "--package=vault-cli" ];
+            meta = meta // {
+              description = "Encrypted cold storage in your own private GitHub repository, for terminals";
+              mainProgram = "ghvault-cli";
+            };
+          });
+
+          default = pkgs.rustPlatform.buildRustPackage (common // {
+            pname = "ghvault";
+            cargoBuildFlags = [ "--package=vault-app" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = runtimeLibsFor pkgs;
             postInstall = ''
@@ -64,13 +80,11 @@
             postFixup = ''
               patchelf --add-rpath ${lib.makeLibraryPath (runtimeLibsFor pkgs)} $out/bin/ghvault
             '';
-            meta = {
+            meta = meta // {
               description = "Encrypted cold storage in your own private GitHub repository";
-              homepage = "https://github.com/marshallsfolly/ghvault";
               mainProgram = "ghvault";
-              platforms = lib.platforms.linux;
             };
-          };
+          });
         }
       );
 
@@ -84,6 +98,8 @@
           runtimeLibs = runtimeLibsFor pkgs;
           windows = pkgs.pkgsCross.mingw-msvcrt-x86_64;
           windowsTool = name: "${windows.stdenv.cc}/bin/${windows.stdenv.cc.targetPrefix}${name}";
+          static = pkgs.pkgsCross.musl64;
+          staticTool = name: "${static.stdenv.cc}/bin/${static.stdenv.cc.targetPrefix}${name}";
           # The part of an AppImage that starts it. It is a static program.
           appimageRuntime = {
             x86_64-linux = pkgs.fetchurl {
@@ -101,7 +117,10 @@
             nativeBuildInputs = with pkgs; [
               (rust-bin.stable."1.99.1".default.override {
                 extensions = [ "rust-src" ];
-                targets = [ "x86_64-pc-windows-gnu" ];
+                targets = [
+                  "x86_64-pc-windows-gnu"
+                  "x86_64-unknown-linux-musl"
+                ];
               })
               bubblewrap
               nasm
@@ -123,6 +142,11 @@
             CC_x86_64_pc_windows_gnu = windowsTool "cc";
             CXX_x86_64_pc_windows_gnu = windowsTool "c++";
             AR_x86_64_pc_windows_gnu = windowsTool "ar";
+            # The same for packaging/cli.sh, which makes a static program.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = staticTool "cc";
+            CC_x86_64_unknown_linux_musl = staticTool "cc";
+            CXX_x86_64_unknown_linux_musl = staticTool "c++";
+            AR_x86_64_unknown_linux_musl = staticTool "ar";
             WINDOWS_OBJDUMP = windowsTool "objdump";
             WINDOWS_PTHREADS = windows.windows.pthreads;
           };

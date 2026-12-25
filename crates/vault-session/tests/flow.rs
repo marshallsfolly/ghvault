@@ -8,21 +8,25 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use github::{Fault, GitHub, repository};
-use vault_app::{
+use vault_core::{
+    batch::{Batch, DiskFile, Source},
+    github::{
+        INSTALL_URL,
+        pace::{Cancel, Clock},
+    },
+    index::{Entry, Index},
+    login::LoginFile,
+    storage::{DEFAULT_LIMIT, Fill, HOME, MAX_LIMIT, Split, Storage},
+};
+use vault_session::{
     flow::{Command, Flow, Screen, Secret, View},
     local::{Plan, plan},
     storage::{Folders, save_recovery_key},
     transfer::{Job, Report},
-};
-use vault_core::{
-    batch::{Batch, DiskFile, Source},
-    github::{INSTALL_URL, pace::Cancel},
-    index::{Entry, Index},
-    login::LoginFile,
-    storage::{DEFAULT_LIMIT, Fill, HOME, MAX_LIMIT, Split, Storage},
 };
 
 const PASSPHRASE: &str = "orbit velvet canyon mango thirteen";
@@ -43,6 +47,7 @@ impl Computer {
             settings: dir.join("settings"),
             index: dir.join("index"),
             login: dir.join("login"),
+            lock: dir.join("lock"),
         };
         Self {
             flow: start(github, &folders),
@@ -669,4 +674,44 @@ fn repositories_can_be_removed_and_can_replace_a_lost_one() {
     other.restart(&github);
     let screen = other.go(Command::Unlock(secret(PASSPHRASE)));
     assert_eq!(opened(screen).1, storage);
+}
+
+#[test]
+fn two_ghvaults_on_one_computer_take_turns() {
+    let github = GitHub::start();
+    let mut window = Computer::new(&github, "turns");
+    set_up(&mut window);
+    let mut terminal = start(&github, &window.folders);
+    let mut run = |command| {
+        let mut views = Vec::new();
+        terminal.handle(command, &mut |view| views.push(view));
+        views.pop().unwrap()
+    };
+    assert_eq!(run(Command::Start).problem, None);
+    let view = run(Command::Unlock(secret(PASSPHRASE)));
+    assert_eq!(view.problem, None);
+
+    // The login is renewed in one, and each renewal works once.
+    let expire = || github.clock.sleep(Duration::from_secs(9 * 3600));
+    expire();
+    let split = Split {
+        per_release: 7,
+        ..Split::default()
+    };
+    assert_eq!(run(Command::SetSplit(split)).problem, None);
+    expire();
+    assert_eq!(run(Command::SetSplit(Split::default())).problem, None);
+    let limit = Command::SetLimit {
+        repo: HOME,
+        limit: 5,
+    };
+    let storage = opened(window.go(limit)).1;
+    assert_eq!(storage.split, Split::default());
+
+    let held = window.folders.lock(false).unwrap();
+    let (screen, problem) = window.fails(Command::SetSplit(split));
+    assert!(problem.contains("busy elsewhere"), "{problem}");
+    assert_eq!(opened(screen).1, storage, "nothing was lost");
+    drop(held);
+    window.go(Command::SetSplit(split));
 }

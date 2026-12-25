@@ -1,0 +1,23 @@
+[package]
+name = "vault-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bip39 = "3.0.0"
+dirs = "7.0.0"
+getrandom = "0.4.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+vault-core = { version = "0.1.0", path = "../vault-core" }
+zeroize = "1.9.2"
+zxcvbn = "3.1.2"
+
+[dev-dependencies]
+base64 = "0.23.1"
+sha2 = "0.11.3"

@@ -1,0 +1,27 @@
+[package]
+name = "vault-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ghvault-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+rpassword = "8.0"
+serde_json = "1.0.157"
+vault-core = { version = "0.1.0", path = "../vault-core" }
+vault-session = { version = "0.1.0", path = "../vault-session" }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+base64 = "0.23.1"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"

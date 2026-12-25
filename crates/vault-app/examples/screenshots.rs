@@ -157,6 +157,7 @@ fn main() {
                         path: "/home/ada/Trip/lock".into(),
                         reason: "links are not stored".into(),
                     }],
+                    complete: false,
                 }),
             ),
             None,

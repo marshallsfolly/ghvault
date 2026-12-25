@@ -38,13 +38,7 @@ impl Row {
     }
 }
 
-pub fn name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-pub fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
+pub use vault_session::text::{name, parent};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cell {

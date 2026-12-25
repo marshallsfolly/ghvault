@@ -18,12 +18,53 @@ app talks only to GitHub.
 - Unlocks with a passphrase, or a recovery key that is shown once.
 - Adds, downloads, searches, renames, moves and deletes files and folders.
 - Carries on with large uploads that were interrupted.
+- Spreads a vault over several private repositories, each with a limit you set.
+  Every one keeps a copy of the encrypted index, so any of them can take over if
+  the main one is lost.
 - Compacts the vault to free space left by deleted files.
 - Shows which assets hold each file.
 
 GitHub can still see how many assets there are, their rounded sizes and when they
 were uploaded. The [vault format](docs/vault-format.md) has the details. The
 design has not been independently audited.
+
+## Running it with Nix
+
+```sh
+nix run github:marshallsfolly/ghvault         # the app
+nix run github:marshallsfolly/ghvault#cli     # the command line
+```
+
+## Command line
+
+`ghvault-cli` uses the same vaults and login as the app, and needs no screen.
+
+```sh
+ghvault-cli login you/my-vault        # or `create`, for a new vault
+ghvault-cli add ~/Photos --to backup
+ghvault-cli ls backup/Photos
+ghvault-cli get backup/Photos --to /tmp
+ghvault-cli status
+ghvault-cli repo add you/my-vault-2 --limit 1TiB
+```
+
+It asks for the passphrase. Scripts can get it from a secret manager, by naming a
+command that prints it:
+
+```sh
+export GHVAULT_PASSPHRASE_COMMAND='pass show ghvault'
+# or
+export GHVAULT_PASSPHRASE_COMMAND='sops decrypt --extract "[\"ghvault\"]" secrets.yaml'
+ghvault-cli --wait add ~/Documents --to backup
+```
+
+`--passphrase-file` reads it from a file, or from standard input as `-`. Whoever
+can read that file or run that command can open the vault.
+
+`add` leaves out files that are in the vault already, so it can run every night.
+It never replaces anything: a file that changed is added as `name (2)`, and the
+old version stays until you delete it. `--json` prints results for other
+programs, and `ghvault-cli help` lists the exit codes and everything else.
 
 ## Building
 
@@ -35,6 +76,7 @@ cargo run -p vault-app           # run it
 cargo test --workspace           # tests, against a simulated GitHub
 packaging/appimage.sh            # dist/GHVault-<version>-<arch>.AppImage
 packaging/windows.sh             # dist/GHVault-<version>-x86_64.exe
+packaging/cli.sh                 # dist/ghvault-cli-<version>-…, for Linux and Windows
 ```
 
 The macOS app is built by the "macOS app" workflow, or with `packaging/macos.sh`
@@ -44,6 +86,8 @@ warn before opening them.
 ## Code
 
 - `crates/vault-core`: encryption, the vault format, and GitHub.
-- `crates/vault-app`: the app, made with [Slint](https://slint.dev).
+- `crates/vault-session`: what the app and the command line share.
+- `crates/vault-cli`: the command line.
+- `crates/vault-app`: the app's window, made with [Slint](https://slint.dev).
 
 The bundled Inter font has its own [licence](crates/vault-app/ui/fonts/Inter-LICENSE.txt).

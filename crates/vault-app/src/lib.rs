@@ -1,13 +1,9 @@
-//! The GHVault desktop app. `flow` decides what to show and never touches the
-//! window, so that it can be tested without one.
+//! The GHVault desktop app's window. What it does is in `vault-session`.
 
 pub mod browse;
-pub mod flow;
-pub mod local;
-pub mod passphrase;
-pub mod storage;
-pub mod transfer;
 pub mod window;
+
+pub use vault_session::{flow, local, passphrase, storage, transfer};
 
 #[allow(clippy::all, clippy::pedantic)]
 pub mod ui {

@@ -26,12 +26,11 @@ use vault_core::{
 use zeroize::Zeroizing;
 
 use crate::{
-    browse::name,
     local::Plan,
     passphrase,
     storage::{Folders, Settings},
+    text::{name, size},
     transfer::{Job, Report},
-    window::size,
 };
 
 /// Large assets fill a home connection with few at once, and small ones gain
@@ -162,6 +161,7 @@ pub struct Flow {
     /// The user is looking at the list of repositories.
     choosing: bool,
     vault: Option<Vault>,
+    patient: bool,
 }
 
 impl Flow {
@@ -178,7 +178,14 @@ impl Flow {
             access_url: INSTALL_URL.to_owned(),
             choosing: false,
             vault: None,
+            patient: false,
         }
+    }
+
+    /// Waits for another GHVault on this computer to finish, instead of
+    /// reporting that it is busy.
+    pub fn be_patient(&mut self) {
+        self.patient = true;
     }
 
     /// Carries out a command, showing progress and then where it led. Blocks,
@@ -221,6 +228,21 @@ impl Flow {
             | Command::MoveInto { .. }
             | Command::Compact(_) => self.opened(None, vec![]).ok(),
             _ => None,
+        };
+        // Another GHVault on this computer uses the same files. Held for one
+        // command at a time, so that an open window is not in the way.
+        let _alone = match uses_files(&command).then(|| self.folders.lock(self.patient)) {
+            Some(Err(e)) => {
+                return show(View {
+                    screen: retry.unwrap_or_else(|| self.locked()),
+                    problem: Some(explain(&e)),
+                });
+            }
+            Some(Ok(lock)) => {
+                self.catch_up();
+                Some(lock)
+            }
+            None => None,
         };
         let mut busy = |screen| {
             show(View {
@@ -403,6 +425,7 @@ impl Flow {
                     "Every file is still stored. Remove it again to finish.",
                 );
                 if !complete {
+                    report.complete = false;
                     report.title = format!("{} is still in use", job.name);
                     report.note = "Some of its files could not be moved.".into();
                 }
@@ -431,6 +454,17 @@ impl Flow {
                 self.client.auth().sign_out()?;
                 Ok(Screen::Connect)
             }
+        }
+    }
+
+    /// GitHub accepts each renewal of a login once, so continue from the
+    /// newest, which another GHVault may have saved.
+    fn catch_up(&self) {
+        if self.vault.is_some()
+            && self.login.is_kept()
+            && let Some(tokens) = self.login.load()
+        {
+            self.client.auth().resume(tokens);
         }
     }
 
@@ -657,6 +691,21 @@ impl Flow {
     }
 }
 
+/// Whether a command reads or writes what is kept on this computer.
+fn uses_files(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Start
+            | Command::Connect(_)
+            | Command::ListRepos
+            | Command::CheckRepos
+            | Command::ChooseRepo(_)
+            | Command::ChangeRepo
+            | Command::RecoveryKeySaved
+            | Command::Lock
+    )
+}
+
 fn options(job: &Job) -> UploadOptions {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     UploadOptions {
@@ -669,6 +718,7 @@ fn options(job: &Job) -> UploadOptions {
 /// Describes how a transfer ended. `kept` says what is left if it stopped.
 fn report(result: TransferResult, (title, note): (&str, &str), kept: &str) -> Report {
     let TransferResult { failures, stopped } = result;
+    let complete = stopped.is_none();
     let (title, note) = match stopped {
         None => (title.to_owned(), note.to_owned()),
         Some(Error::Cancelled) => ("Cancelled".to_owned(), kept.to_owned()),
@@ -681,6 +731,7 @@ fn report(result: TransferResult, (title, note): (&str, &str), kept: &str) -> Re
         title,
         note,
         failures,
+        complete,
     }
 }
 

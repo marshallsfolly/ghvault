@@ -23,6 +23,8 @@ pub struct Folders {
     pub index: PathBuf,
     /// The encrypted GitHub login.
     pub login: PathBuf,
+    /// Locked by whoever is using the others.
+    pub lock: PathBuf,
 }
 
 impl Folders {
@@ -32,7 +34,37 @@ impl Folders {
             settings: dirs::config_dir()?.join("ghvault"),
             index: data.join("index"),
             login: data.join("login"),
+            lock: data.join("lock"),
         })
+    }
+
+    /// Keeps other GHVaults on this computer from using the folders until the
+    /// result is dropped, or this program ends.
+    pub fn lock(&self, wait: bool) -> Result<fs::File> {
+        if let Some(folder) = self.lock.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let mut options = fs::OpenOptions::new();
+        let file = options.create(true).append(true).open(&self.lock)?;
+        let busy = match wait {
+            true => {
+                file.lock()?;
+                false
+            }
+            false => match file.try_lock() {
+                Ok(()) => false,
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            },
+        };
+        match busy {
+            true => Err(Error::Io(
+                "GHVault is busy elsewhere on this computer, in a window or a terminal. Try again \
+                 when that is done."
+                    .into(),
+            )),
+            false => Ok(file),
+        }
     }
 
     /// Unreadable settings only mean choosing the repository again.

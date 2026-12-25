@@ -119,6 +119,8 @@ pub struct Report {
     pub title: String,
     pub note: String,
     pub failures: Vec<Failure>,
+    /// Whether it got to the end. Some files may have been left out even so.
+    pub complete: bool,
 }
 
 /// Works out the speed over the last few seconds.
