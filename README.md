@@ -85,8 +85,8 @@ packaging/cli.sh                 # dist/ghvault-cli-<version>-…, for Linux and
 ```
 
 The "Release" workflow builds all of them, and `packaging/macos.sh` for macOS, on
-GitHub's machines. Pushing a tag such as `v0.1.0` publishes them. Builds are not signed by a registered developer, so Windows and macOS
-warn before opening them.
+GitHub's machines. Pushing a tag such as `v0.1.0` publishes them. Builds are not
+signed by a registered developer, so Windows and macOS warn before opening them.
 
 ## Code
 
@@ -94,5 +94,10 @@ warn before opening them.
 - `crates/vault-session`: what the app and the command line share.
 - `crates/vault-cli`: the command line.
 - `crates/vault-app`: the app's window, made with [Slint](https://slint.dev).
+- `site`: the website, https://ghvault.marshall.nexus, which `packaging/site.sh`
+  puts online.
 
+## Licence
+
+GHVault is free software under the [GNU General Public License, version 3](LICENSE).
 The bundled Inter font has its own [licence](crates/vault-app/ui/fonts/Inter-LICENSE.txt).

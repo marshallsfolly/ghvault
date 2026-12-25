@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GHVault</title>
+<meta name="claude:search" content="Website for GHVault, a desktop app and command line that keeps encrypted files in your own private GitHub repositories. Shows the app, a map of how files are split into pieces, how it works, its limits, and downloads for Linux, Windows and macOS. Cool blue, light and dark.">
+<meta name="description" content="Encrypted cold storage in your own private GitHub repositories. For Linux, Windows and macOS.">
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="icon.svg">
+<link rel="canonical" href="https://ghvault.marshall.nexus/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="GHVault">
+<meta property="og:title" content="Cold storage in your own GitHub repository">
+<meta property="og:description" content="GHVault encrypts files on your computer and keeps them in private repositories that belong to you. For Linux, Windows and macOS.">
+<meta property="og:url" content="https://ghvault.marshall.nexus/">
+<meta property="og:image" content="https://ghvault.marshall.nexus/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="GHVault. Cold storage in your own GitHub repository, beside a map of stored pieces.">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+@font-face{font-family:Inter;src:url(InterVariable.ttf);font-weight:100 900;font-display:swap}
+:root{color-scheme:light dark;--bg:light-dark(#f8fbfc,#0b1319);--side:light-dark(#e3eef2,#101b23);--line:light-dark(#cfdce2,#24343f);--ink:light-dark(#0d1d26,#e9f1f5);--muted:light-dark(#4d626e,#94a9b5);--accent:light-dark(#0a6d94,#83d6f6);--on:light-dark(#fff,#06222e);--cell:light-dark(#a9c3cf,#2f4b5c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(40px,6vw,88px) max(5vw,16px,calc(50vw - 620px))}
+.tint{background:var(--side)}
+h1{font-size:clamp(36px,5vw,52px);line-height:1.05;letter-spacing:-.025em;margin:0 0 20px;text-wrap:balance}
+h2{font-size:clamp(26px,3vw,36px);line-height:1.12;letter-spacing:-.02em;margin:0 0 14px;text-wrap:balance}
+h3{font-size:18px;margin:0 0 6px}
+p{margin:0 0 16px;max-width:64ch}
+a{color:var(--accent)}
+.muted,small{color:var(--muted)}small{font-size:14px}
+nav{display:flex;flex-wrap:wrap;gap:4px 24px;align-items:center}nav.band{padding-block:14px}
+nav b{font-size:19px;margin-right:auto}
+nav a{color:var(--ink);text-decoration:none;padding:10px 0}nav a:hover{text-decoration:underline}
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(28px,4vw,64px);align-items:center;padding-top:clamp(24px,3vw,48px)}
+.hero img{width:100%;height:auto;display:block;border-radius:10px;border:1px solid var(--line);box-shadow:0 24px 60px -24px #0007}
+.row{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0 14px}
+.button,button{font:600 16px Inter,system-ui,sans-serif;min-height:44px;padding:10px 20px;border-radius:8px;border:1px solid var(--muted);color:var(--ink);background:none;text-decoration:none;cursor:pointer}
+.main,button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.repos{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(16px,3vw,40px);margin:24px 0 16px}
+.repos div{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:4px;margin-top:10px}
+.repos i{aspect-ratio:1;border-radius:4px;background:var(--cell)}
+.repos i.free{background:none;border:1px solid var(--line)}
+.repos i.on{background:var(--accent)}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px clamp(24px,4vw,56px);margin-top:28px}
+.three p{margin:0}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:36px clamp(28px,5vw,80px)}
+.get{border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1.3fr) auto auto;gap:12px;align-items:center;padding:18px 0}
+.get p{margin:0}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;overflow-x:auto;font-size:15px;margin:0 0 16px}
+ul{margin:0;padding-left:20px}li{margin-bottom:8px}
+footer{display:flex;flex-wrap:wrap;gap:8px 28px;border-top:1px solid var(--line)}footer.band{padding-block:28px}
+@media(max-width:820px){.hero,.two,.three{grid-template-columns:minmax(0,1fr)}.get{grid-template-columns:repeat(2,minmax(0,1fr))}.get p{grid-column:1/-1}.get a{text-align:center}}
+@media(max-width:480px){nav b{width:100%}.repos{gap:12px}.repos div{grid-template-columns:repeat(4,minmax(0,1fr))}.repos small{font-size:13px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<nav class="band"><b>GHVault</b><a href="#how">How it works</a><a href="#know">Good to know</a><a href="https://github.com/marshallsfolly/ghvault">Source code</a></nav>
+
+<main>
+<section class="band hero">
+  <div>
+    <h1>Cold storage in your own GitHub repository</h1>
+    <p>GHVault encrypts files on your computer and keeps them in private repositories that belong to you. Only your passphrase or recovery key opens them.</p>
+    <div class="row"><a class="button main" href="#download">Download</a><a class="button" href="https://github.com/marshallsfolly/ghvault">Source code</a></div>
+    <small>For Linux, Windows and macOS. Early test version.</small>
+  </div>
+  <picture><source srcset="app-dark.webp" media="(prefers-color-scheme:dark)"><img src="app-light.webp" width="1280" height="800" alt="The GHVault window: a list of files and folders, and a map of the pieces they are stored in"></picture>
+</section>
+
+<section class="band tint" id="how">
+  <h2>Big files are split and spread out</h2>
+  <p>GitHub takes files of just under 2 GiB, so GHVault cuts bigger ones into pieces and packs small ones together. You see ordinary files and folders. Choose one to see its pieces.</p>
+  <div class="row" id="files"></div>
+  <div class="repos" id="repos"></div>
+  <p class="muted" id="said" aria-live="polite"></p>
+  <div class="three">
+    <div><h3>Encrypted before it leaves</h3><p>Contents, names and folders are encrypted on your computer with XChaCha20-Poly1305. GitHub sees how much you store and when.</p></div>
+    <div><h3>Several repositories</h3><p>Give each one a limit of up to 2 TiB, and choose how files fill them. Add or remove repositories whenever you like.</p></div>
+    <div><h3>The index is in every one</h3><p>Each repository keeps an encrypted copy of the file list. If the main one is lost, another can take its place.</p></div>
+  </div>
+</section>
+
+<section class="band" id="download">
+  <h2>Download</h2>
+  <p>Nothing else has to be installed. You need a GitHub account and a private repository for the vault.</p>
+  <div id="get"></div>
+  <p style="margin-top:20px"><small>These builds aren't signed yet, so Windows and macOS warn you the first time. On Windows choose "More info", then "Run anyway". On macOS allow it in System Settings, under Privacy &amp; Security. On Linux, make the AppImage executable first. <a href="https://github.com/marshallsfolly/ghvault/releases">All releases and checksums</a></small></p>
+</section>
+
+<section class="band tint two">
+  <div>
+    <h2>Runs in scripts too</h2>
+    <p>The command line opens the same vaults as the app. It can take the passphrase from <code>pass</code>, <code>sops</code> or any other command that prints it.</p>
+    <p>Files already in the vault are skipped. A file that changed is stored as a new copy beside the old one.</p>
+  </div>
+  <div>
+    <pre>export GHVAULT_PASSPHRASE_COMMAND='pass show ghvault'
+ghvault-cli login you/my-vault
+ghvault-cli add ~/Photos --to backup
+ghvault-cli get backup/Photos --to /tmp</pre>
+    <p>With Nix, without downloading anything first:</p>
+    <pre>nix run github:marshallsfolly/ghvault
+nix run github:marshallsfolly/ghvault#cli -- status</pre>
+  </div>
+</section>
+
+<section class="band two" id="know">
+  <h2>Good to know before you store anything</h2>
+  <ul>
+    <li><strong>It's an early version.</strong> Keep another copy of anything you can't replace.</li>
+    <li><strong>A lost passphrase can't be reset.</strong> The recovery key, shown once when you create the vault, is the only other way in.</li>
+    <li><strong>The index can be rebuilt, your files can't.</strong> Each piece is in one repository. If GitHub removes that repository or your account, those pieces are gone.</li>
+    <li><strong>GitHub's terms apply.</strong> GitHub sets no total size for releases, but it can act on heavy use.</li>
+  </ul>
+</section>
+</main>
+
+<footer class="band"><span>GHVault</span><a href="https://github.com/marshallsfolly/ghvault">Source code</a><a href="https://github.com/marshallsfolly/ghvault/blob/main/docs/vault-format.md">Vault format</a><a href="https://github.com/marshallsfolly/ghvault/issues">Report a problem</a><a href="https://github.com/marshallsfolly/ghvault/blob/main/LICENSE">GPL-3.0 licence</a><small>Not made or endorsed by GitHub.</small></footer>
+
+<script>
+{
+const $ = id => document.getElementById(id), V = '0.1.0';
+const url = 'https://github.com/marshallsfolly/ghvault/releases/download/v' + V + '/';
+$('get').innerHTML = [
+  ['Linux', '64-bit Intel or AMD', `GHVault-${V}-x86_64.AppImage`, `ghvault-cli-${V}-x86_64-linux.tar.gz`],
+  ['Windows', '64-bit Intel or AMD', `GHVault-${V}-x86_64.exe`, `ghvault-cli-${V}-x86_64-windows.exe`],
+  ['macOS', 'version 11 or later, Apple or Intel', `GHVault-${V}-macos.zip`, `ghvault-cli-${V}-macos.tar.gz`],
+].map(([os, on, app, cli]) => `<div class="get"><p><strong>${os}</strong> <span class="muted">${on}</span></p><a class="button main" href="${url + app}" aria-label="App for ${os}">App</a><a class="button" href="${url + cli}" aria-label="Command line for ${os}">Command line</a></div>`).join('');
+
+// Example vault: whole pieces of up to 2 GiB, dealt out evenly.
+const files = [['Wedding footage', 38.2], ['Studio sessions', 29], ['Old laptop backup.tar', 19.6], ['Map tiles.mbtiles', 7.4]];
+const names = ['my-vault', 'my-vault-2', 'my-vault-3'], each = 24, cells = [];
+files.forEach(([, size], f) => { for (let i = 0; i < Math.ceil(size / 2); i++) cells.push(f) });
+$('repos').innerHTML = names.map((n, r) => `<section><small>${n}</small><div>${Array.from({length: each}, (_, i) => { const f = cells[i * 3 + r]; return f === undefined ? '<i class="free"></i>' : `<i data-f="${f}"></i>` }).join('')}</div></section>`).join('');
+$('files').innerHTML = files.map(([n], f) => `<button id="file-${f}">${n}</button>`).join('');
+const show = f => {
+  document.querySelectorAll('#repos i').forEach(c => c.classList.toggle('on', c.dataset.f === String(f)));
+  files.forEach((_, i) => $('file-' + i).setAttribute('aria-pressed', i === f));
+  $('said').textContent = `${files[f][0]} is ${files[f][1]} GiB, in ${cells.filter(c => c === f).length} pieces across 3 repositories. This is an example vault.`;
+};
+files.forEach((_, f) => $('file-' + f).onclick = () => show(f));
+show(0);
+}
+</script>
+</body>
+</html>

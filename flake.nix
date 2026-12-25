@@ -54,6 +54,7 @@
           };
           meta = {
             homepage = "https://github.com/marshallsfolly/ghvault";
+            license = lib.licenses.gpl3Only;
             platforms = lib.platforms.linux;
           };
         in
@@ -150,6 +151,9 @@
             WINDOWS_OBJDUMP = windowsTool "objdump";
             WINDOWS_PTHREADS = windows.windows.pthreads;
           };
+
+          # For packaging/site.sh, which puts the website online.
+          site = pkgs.mkShellNoCC { packages = [ pkgs.wrangler ]; };
         }
       );
     };
