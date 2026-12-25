@@ -214,6 +214,12 @@ impl Batch {
         self.slots.len()
     }
 
+    /// The size each asset will have on GitHub.
+    pub fn stored_sizes(&self) -> Vec<u64> {
+        let sizes = (0..self.asset_count()).map(|n| layout::stored_len(self.asset_len(n)));
+        sizes.map(|size| size.unwrap_or(0)).collect()
+    }
+
     /// Plaintext bytes to upload.
     pub fn total(&self) -> u64 {
         self.total

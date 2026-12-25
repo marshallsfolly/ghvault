@@ -20,7 +20,8 @@ use vault_core::{
     index::{Entry, Index, numbered},
     keys::RecoveryKey,
     login::LoginFile,
-    vault::{Known, TransferResult, Unlock, UploadOptions, Vault},
+    storage::{DEFAULT_LIMIT, Split, Storage},
+    vault::{Found, Known, TransferResult, Unlock, UploadOptions, Vault},
 };
 use zeroize::Zeroizing;
 
@@ -28,7 +29,7 @@ use crate::{
     browse::name,
     local::Plan,
     passphrase,
-    storage::{DEFAULT_LIMIT, Folders, Settings},
+    storage::{Folders, Settings},
     transfer::{Job, Report},
     window::size,
 };
@@ -73,7 +74,17 @@ pub enum Command {
     },
     /// Frees space left by removed files.
     Compact(Arc<Job>),
-    SetLimit(u64),
+    /// Changes how much one of the vault's repositories may hold.
+    SetLimit {
+        repo: u64,
+        limit: u64,
+    },
+    SetSplit(Split),
+    /// Looks for repositories that could give the vault more room.
+    FindSpare,
+    AddRepo(String),
+    /// Moves files out of a repository, and stops using it.
+    RemoveRepo(u64, Arc<Job>),
     Lock,
     /// Go back and pick another repository.
     ChangeRepo,
@@ -111,12 +122,17 @@ pub enum Screen {
     },
     Unlock {
         repo: String,
+        /// The vault's main repository, if it is lost and this one is to take
+        /// its place.
+        lost: Option<String>,
     },
     Open {
         repo: String,
         index: Arc<Index>,
-        /// Most bytes the user wants stored.
-        limit: u64,
+        /// The repositories it is spread over.
+        storage: Storage,
+        /// Repositories that could be added, if the user asked for them.
+        spare: Option<Vec<String>>,
         /// How a transfer went, if one just ended.
         report: Option<Report>,
         /// Entries to go to and select.
@@ -137,8 +153,9 @@ pub struct Flow {
     client: Client,
     folders: Folders,
     login: LoginFile,
-    limit: u64,
     repo: Option<RepoInfo>,
+    /// The main repository that `repo` is to take the place of.
+    lost: Option<String>,
     /// The latest list, to look up the one the user picks.
     repos: Vec<RepoInfo>,
     access_url: String,
@@ -154,7 +171,7 @@ impl Flow {
         Self {
             client,
             repo: settings.repo,
-            limit: settings.limit.unwrap_or(DEFAULT_LIMIT),
+            lost: None,
             folders,
             login,
             repos: Vec::new(),
@@ -186,16 +203,17 @@ impl Flow {
                 .repo
                 .clone()
                 .map(|r| Screen::NewPassphrase { repo: r.full_name }),
-            Command::Unlock(_) | Command::UnlockWithRecoveryKey(_) => self
-                .repo
-                .clone()
-                .map(|r| Screen::Unlock { repo: r.full_name }),
+            Command::Unlock(_) | Command::UnlockWithRecoveryKey(_) => Some(self.locked()),
             Command::ListRepos | Command::ChooseRepo(_) | Command::ChangeRepo => {
                 Some(self.repos_screen())
             }
             // The vault is still open.
             Command::RecoveryKeySaved
-            | Command::SetLimit(_)
+            | Command::SetLimit { .. }
+            | Command::SetSplit(_)
+            | Command::FindSpare
+            | Command::AddRepo(_)
+            | Command::RemoveRepo(..)
             | Command::Upload(..)
             | Command::Download { .. }
             | Command::Remove(_)
@@ -224,7 +242,7 @@ impl Flow {
                 problem: Some("Your GitHub login has ended. Please connect again.".into()),
             },
             Err(Error::PassphraseChanged) => View {
-                screen: retry_unlock(self.repo.as_ref()),
+                screen: self.locked(),
                 problem: Some(
                     "The passphrase was changed on another computer. Enter the new one.".into(),
                 ),
@@ -235,7 +253,7 @@ impl Flow {
                 problem: Some("That repository no longer has a vault in it.".into()),
             },
             Err(Error::VaultExists) => View {
-                screen: retry_unlock(self.repo.as_ref()),
+                screen: self.locked(),
                 problem: Some("That repository already has a vault. Unlock it instead.".into()),
             },
             Err(e) => View {
@@ -251,7 +269,7 @@ impl Flow {
         match command {
             Command::Start => {
                 // Needs no network, so the app starts straight away.
-                Ok(retry_unlock(self.repo.as_ref()))
+                Ok(self.locked())
             }
             Command::Connect(cancel) => {
                 busy(Screen::Busy("Contacting GitHub"));
@@ -262,9 +280,7 @@ impl Flow {
                 });
                 self.client.auth().finish_login(&code, &cancel)?;
                 match &self.repo {
-                    Some(repo) => Ok(Screen::Unlock {
-                        repo: repo.full_name.clone(),
-                    }),
+                    Some(_) => Ok(self.locked()),
                     None => self.list_repos(busy),
                 }
             }
@@ -273,14 +289,28 @@ impl Flow {
                 let chosen = self.repos.iter().find(|r| r.full_name == name && r.private);
                 let chosen = chosen.cloned().ok_or(Error::NoVault)?;
                 busy(Screen::Busy("Looking for a vault"));
-                let exists = Vault::exists(&Repo::new(self.client.clone(), &chosen))?;
-                let repo = chosen.full_name.clone();
-                self.repo = Some(chosen);
-                Ok(if exists {
-                    Screen::Unlock { repo }
-                } else {
-                    Screen::NewPassphrase { repo }
-                })
+                self.lost = None;
+                let find = |info: &RepoInfo| Vault::find(&Repo::new(self.client.clone(), info));
+                match find(&chosen)? {
+                    Found::Nothing => {
+                        let repo = chosen.full_name.clone();
+                        self.repo = Some(chosen);
+                        return Ok(Screen::NewPassphrase { repo });
+                    }
+                    Found::Vault => self.repo = Some(chosen),
+                    Found::Part { main, id } => {
+                        let same = |r: &&RepoInfo| r.full_name == main || (id != 0 && r.id == id);
+                        let found = self.repos.iter().find(same).cloned();
+                        match found {
+                            Some(found) if find(&found)? == Found::Vault => self.repo = Some(found),
+                            _ => {
+                                self.repo = Some(chosen);
+                                self.lost = Some(main);
+                            }
+                        }
+                    }
+                }
+                Ok(self.locked())
             }
             Command::CreateVault(passphrase) => {
                 if !passphrase::is_strong(&passphrase) {
@@ -330,15 +360,58 @@ impl Flow {
                 let report = self.compact(&job)?;
                 self.opened(Some(report), vec![])
             }
-            Command::SetLimit(limit) => {
-                self.limit = limit;
-                self.remember()?;
+            Command::SetLimit { repo, limit } => {
+                self.vault()?.set_limit(repo, limit)?;
                 self.opened(None, vec![])
+            }
+            Command::SetSplit(split) => {
+                self.vault()?.set_split(split)?;
+                self.opened(None, vec![])
+            }
+            Command::FindSpare => {
+                self.repos = self.client.repositories()?;
+                let mut screen = self.opened(None, vec![])?;
+                if let Screen::Open { storage, spare, .. } = &mut screen {
+                    let used = |r: &RepoInfo| storage.repos.iter().any(|s| s.name == r.full_name);
+                    let free = self.repos.iter().filter(|r| r.private && !used(r));
+                    *spare = Some(free.map(|r| r.full_name.clone()).collect());
+                }
+                Ok(screen)
+            }
+            Command::AddRepo(name) => {
+                let chosen = self.repos.iter().find(|r| r.full_name == name);
+                let chosen = chosen.cloned().ok_or(Error::Conflict)?;
+                let added = self.vault()?.add_repo(&chosen, DEFAULT_LIMIT);
+                added.map_err(|e| match e {
+                    // It would otherwise be taken for the open vault's own.
+                    Error::VaultExists => Error::Io(
+                        "That repository has a vault of its own, so it can't be added.".into(),
+                    ),
+                    other => other,
+                })?;
+                self.opened(None, vec![])
+            }
+            Command::RemoveRepo(id, job) => {
+                let result = self.vault()?.remove_repo(id, &options(&job), &job.progress);
+                let complete = result.failures.is_empty();
+                let mut report = report(
+                    result,
+                    (
+                        &format!("{} is removed", job.name),
+                        "Its files are in your other repositories. You can delete it on GitHub.",
+                    ),
+                    "Every file is still stored. Remove it again to finish.",
+                );
+                if !complete {
+                    report.title = format!("{} is still in use", job.name);
+                    report.note = "Some of its files could not be moved.".into();
+                }
+                self.opened(Some(report), vec![])
             }
             Command::Lock => {
                 self.vault = None;
                 self.suspend_login();
-                Ok(retry_unlock(self.repo.as_ref()))
+                Ok(self.locked())
             }
             Command::ChangeRepo => {
                 self.vault = None;
@@ -352,11 +425,23 @@ impl Flow {
             Command::SignOut => {
                 self.vault = None;
                 self.repo = None;
+                self.lost = None;
                 self.repos.clear();
                 self.remember()?;
                 self.client.auth().sign_out()?;
                 Ok(Screen::Connect)
             }
+        }
+    }
+
+    /// The unlock screen, or the first one if no vault is known.
+    fn locked(&self) -> Screen {
+        match &self.repo {
+            Some(repo) => Screen::Unlock {
+                repo: repo.full_name.clone(),
+                lost: self.lost.clone(),
+            },
+            None => Screen::Connect,
         }
     }
 
@@ -409,7 +494,6 @@ impl Flow {
     fn remember(&self) -> Result<()> {
         self.folders.save(&Settings {
             repo: self.repo.clone(),
-            limit: Some(self.limit),
         })
     }
 
@@ -427,7 +511,11 @@ impl Flow {
             Some(known)
         };
         let resumed = known.is_some();
-        let vault = match Vault::open_known(repo, &self.folders.index, unlock, known) {
+        let opened = match self.lost {
+            Some(_) => Vault::restore(repo, &self.folders.index, unlock),
+            None => Vault::open_known(repo, &self.folders.index, unlock, known),
+        };
+        let vault = match opened {
             Ok(vault) => vault,
             Err(Error::SignedOut) => {
                 self.client.auth().suspend();
@@ -442,6 +530,7 @@ impl Flow {
         };
         self.keep_login(&vault);
         self.vault = Some(vault);
+        self.lost = None;
         // Only a convenience, so not worth refusing to open the vault for.
         let _ = self.remember();
         self.opened(None, vec![])
@@ -471,7 +560,8 @@ impl Flow {
         Ok(Screen::Open {
             repo,
             index: vault.shared_index(),
-            limit: self.limit,
+            storage: vault.storage(),
+            spare: None,
             report,
             reveal,
             waste: vault.waste(),
@@ -611,16 +701,6 @@ pub fn describe(failures: &[Failure]) -> String {
     text
 }
 
-/// The unlock screen, or the first one if no vault is known.
-fn retry_unlock(repo: Option<&RepoInfo>) -> Screen {
-    match repo {
-        Some(repo) => Screen::Unlock {
-            repo: repo.full_name.clone(),
-        },
-        None => Screen::Connect,
-    }
-}
-
 /// An error in words that say what to do about it.
 fn explain(error: &Error) -> String {
     match error {
@@ -646,6 +726,14 @@ fn explain(error: &Error) -> String {
         }
         Error::Conflict => {
             "That name is already taken, or the file changed on another computer.".into()
+        }
+        Error::Full => {
+            "Your repositories have reached their limits. Raise one or add a repository in Storage."
+                .into()
+        }
+        Error::StorageRepo => {
+            "That repository gives extra room to a vault in another one. Choose a different one."
+                .into()
         }
         Error::BadPath => "That name can't be used.".into(),
         Error::Io(why) => why.clone(),

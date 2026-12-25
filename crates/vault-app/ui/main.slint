@@ -1,14 +1,17 @@
 import { AboutSlint, Palette } from "std-widgets.slint";
 import {
-    App, Cell, Confirm, Files, Local, Page, Place, Repo, Row, Stage, Transfer
+    App, Cell, Confirm, Files, Local, Page, Place, Repo, Row, Space, Stage, Store, Transfer
 } from "app.slint";
 import { Theme } from "theme.slint";
 import {
     BusyPage, CodePage, ConnectPage, NewPassphrasePage, RecoveryKeyPage, ReposPage, UnlockPage
 } from "pages.slint";
 import { BrowsePage, ConfirmPage, LocalPage } from "browse.slint";
+import { StoragePage } from "storage.slint";
 
-export { App, Cell, Confirm, Files, Local, Page, Place, Repo, Row, Stage, Transfer }
+export {
+    App, Cell, Confirm, Files, Local, Page, Place, Repo, Row, Space, Stage, Store, Transfer
+}
 
 // The vault as a field of sealed blocks.
 component SealedBlocks inherits Rectangle {
@@ -42,8 +45,10 @@ export component MainWindow inherits Window {
     if App.page == Page.open: BrowsePage { }
     if App.page == Page.local: LocalPage { }
     if App.page == Page.confirm: ConfirmPage { }
+    if App.page == Page.storage: StoragePage { }
 
-    if App.page != Page.open && App.page != Page.local && App.page != Page.confirm: HorizontalLayout {
+    if App.page != Page.open && App.page != Page.local && App.page != Page.confirm
+        && App.page != Page.storage: HorizontalLayout {
         x: 0px;
         y: 0px;
         width: root.width;

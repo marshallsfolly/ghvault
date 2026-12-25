@@ -28,6 +28,7 @@ use vault_core::{
     index::{Change, Entry, Extent, File, Index, Partial, Piece},
     layout::MAX_DATA,
     object::ObjectId,
+    storage::{RepoSpace, Split, Storage},
 };
 
 struct Headless(Rc<MinimalSoftwareWindow>);
@@ -68,10 +69,26 @@ fn main() {
         access_url: vault_core::github::INSTALL_URL.into(),
     };
     let index = Arc::new(sample());
+    let space = |id, name: &str, used: u64, limit: u64, reachable| RepoSpace {
+        id,
+        name: name.into(),
+        limit: limit << 30,
+        used: used << 30,
+        releases: 1,
+        reachable,
+    };
     let open = |index: &Arc<Index>, report| Screen::Open {
         repo: repo(),
         index: index.clone(),
-        limit: 500 << 30,
+        storage: Storage {
+            repos: vec![
+                space(0, "ada/my-vault", 500, 500, true),
+                space(1, "ada/my-vault-2", 212, 2048, true),
+                space(2, "ada/old-laptop", 0, 500, false),
+            ],
+            split: Split::default(),
+        },
+        spare: None,
         report,
         reveal: vec![],
         waste: Some(vault_core::compact::Waste {
@@ -112,8 +129,19 @@ fn main() {
         ),
         (
             "unlock",
-            Screen::Unlock { repo: repo() },
+            Screen::Unlock {
+                repo: repo(),
+                lost: None,
+            },
             Some("That is not the right key for this vault."),
+        ),
+        (
+            "restore",
+            Screen::Unlock {
+                repo: "ada/my-vault-2".into(),
+                lost: Some(repo()),
+            },
+            None,
         ),
         ("busy", Screen::Busy("Unlocking"), None),
         ("empty", open(&Arc::default(), None), None),
@@ -205,6 +233,22 @@ fn main() {
                     },
                 );
             });
+            with_ui("storage", &|ui| ui.open_storage(&window));
+            let mut screen = open(&index, None);
+            if let Screen::Open { spare, .. } = &mut screen {
+                *spare = Some(vec!["ada/photos".into()]);
+            }
+            let problem = Some("A limit can be from 0 to 2,048 GiB, which is 2 TiB.".into());
+            window::with(|ui| ui.show(&window, View { screen, problem }));
+            draw("storage-add");
+            // The whole page, without scrolling.
+            surface.set_size(PhysicalSize::new(width, 1500));
+            draw("storage-tall");
+            surface.set_size(PhysicalSize::new(width, height));
+            with_ui("storage-remove", &|ui| ui.ask_to_remove_repo(&window, 1));
+            window
+                .global::<vault_app::ui::App>()
+                .set_page(vault_app::ui::Page::Open);
             with_ui("uploading", &|ui| {
                 ui.start(&window, Arc::new(Job::upload("ui", &ready().batch)));
             });

@@ -37,6 +37,10 @@ pub enum Error {
     NoVault,
     /// The repository already has a vault in it.
     VaultExists,
+    /// The repository gives extra room to a vault in another one.
+    StorageRepo,
+    /// Every repository is at the limit the user set.
+    Full,
     /// The passphrase was changed on another computer, and this is the old one.
     PassphraseChanged,
     /// The operating system could not supply random bytes.
@@ -62,6 +66,10 @@ impl fmt::Display for Error {
             Self::Cancelled => f.write_str("cancelled"),
             Self::NoVault => f.write_str("this repository has no vault"),
             Self::VaultExists => f.write_str("this repository already has a vault"),
+            Self::StorageRepo => {
+                f.write_str("this repository gives extra room to a vault in another one")
+            }
+            Self::Full => f.write_str("every repository has reached its limit"),
             Self::PassphraseChanged => {
                 f.write_str("the passphrase was changed on another computer")
             }

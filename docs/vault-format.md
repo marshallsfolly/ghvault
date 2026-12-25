@@ -1,7 +1,8 @@
 # GHVault format, version 1
 
 Status: **draft**. `vault-core` implements everything here except thumbnails
-and recovering from the `index` release if the git branch is lost.
+and recovering the main repository from its own `index` release if only its git
+branch is lost.
 
 ## Goals
 
@@ -24,6 +25,9 @@ they only hint at the size of a file that was uploaded on its own.
 | Encrypted index | `index/` in the git tree, an `index` release, and a local copy |
 | Restore steps, nothing private | `README.md` in the git tree |
 | File contents and thumbnails | Release assets, up to 1,000 per release |
+
+Assets may also be in the releases of other private repositories, see
+[Several repositories](#several-repositories).
 
 The first commit creates `vault.json`, because a release needs a commit to
 attach to.
@@ -106,7 +110,8 @@ changes until the end.
 - **Prefix:** sequence number, id of the previous segment, whether this starts a
   snapshot, and whether the next segment belongs to the same save.
 - **Changes:** add asset, drop asset, put entry, remove entry, move a file or
-  folder, and repoint. Repoint says which bytes of an asset were copied to
+  folder, repoint, set repository, set split, and
+  drop repository. Repoint says which bytes of an asset were copied to
   another one, without naming files. Every extent copied in full follows; others
   stay where they are.
 - **Entries:** a folder, a file, or an unfinished file. An unfinished file has
@@ -143,6 +148,42 @@ downloaded again. If the repository copy is lost, it can be restored from here.
 named `index`, so a deleted or overwritten branch does not lose the vault. Old
 segments are removed when a snapshot replaces them. User files are never stored
 in the git tree, because git history would keep them after deletion.
+
+## Several repositories
+
+The index lists the repositories that hold assets, each with GitHub's number for
+it, its name when it was added, and the most bytes to put in it. The vault's own
+repository has number 0. The number still finds a repository that was renamed.
+The index does not say where each asset is: the app lists the releases of every
+repository and finds assets by name.
+
+- **Limit:** 500 GiB for each repository unless changed, up to 2 TiB. With a
+  limit of 0 a repository gets no new assets.
+- **Split:** how many assets to put in a release before starting another (1 to
+  1,000), and whether to fill repositories in order or to pick the one that holds
+  least. Changes apply to later uploads only.
+- Compacting may go past the limits, because it needs room before it frees some.
+- A repository that cannot be reached leaves the files in it unavailable. The
+  rest of the vault still works.
+- Every repository has an `index` release with a copy of `vault.json` and the
+  index segments, updated after each save.
+- **Removing** one stores its data again in the others, drops it from the index,
+  and then deletes its releases and `ghvault-storage.json`. If another computer
+  was storing in it meanwhile, it is emptied again or put back on the list.
+- **If the vault's own repository is lost**, any other can take its place. The
+  copy in its `index` release is checked and committed to its git tree, and the
+  index then lists it as number 0. The other repositories are told of the new
+  one. A copy may miss the latest save if GitHub could not be reached then.
+
+**A repository never serves two vaults**, because each would delete the other's
+assets as leftovers. Adding one first commits `ghvault-storage.json` to it, with
+the name and number of the vault's repository and
+`HKDF-SHA256(master key, info = "ghvault/v1/storage")` in hex. A repository is
+refused if it has another vault's file, a `vault.json`, or `vault-` releases
+without that file.
+
+Versions of the app from before these changes existed cannot open a vault
+that uses them. A vault with only default settings does not.
 
 ## Batching and rate limits
 

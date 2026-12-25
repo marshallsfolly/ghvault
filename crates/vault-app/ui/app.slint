@@ -10,6 +10,7 @@ export enum Page {
     // Choosing files or folders on this computer.
     local,
     confirm,
+    storage,
 }
 
 export struct Repo {
@@ -28,6 +29,8 @@ export global App {
     in property <string> access-url;
     in property <[Repo]> repos;
     in property <string> repo;
+    // The vault's main repository, if `repo` is to take its place.
+    in property <string> lost;
     in property <string> recovery-key;
     // Where the recovery key was saved, once it has been.
     in property <string> key-file;
@@ -117,6 +120,35 @@ export global Files {
     callback add();
     callback download();
     callback lock();
+}
+
+// A repository that holds files.
+export struct Store {
+    name: string,
+    info: string,
+    used: float,
+    // In GiB.
+    limit: string,
+    away: bool,
+}
+
+// How the vault is spread over repositories and releases.
+export global Space {
+    in property <[Store]> repos;
+    in property <string> per-release;
+    in property <bool> evenly;
+    // Repositories that could be added, once they have been looked for.
+    in property <bool> searched;
+    in property <[string]> spare;
+
+    callback open();
+    callback close();
+    callback set-limit(repo: int, gib: string);
+    callback set-per-release(assets: string);
+    callback set-evenly(evenly: bool);
+    callback find();
+    callback add(name: string);
+    callback remove(repo: int);
 }
 
 export global Transfer {

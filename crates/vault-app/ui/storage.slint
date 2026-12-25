@@ -1,0 +1,382 @@
+import { ScrollView } from "std-widgets.slint";
+import { App, Files, Space, Stage, Store, Transfer } from "app.slint";
+import { BackButton } from "browse.slint";
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, Field, Note } from "controls.slint";
+
+component Section inherits Text {
+    color: Theme.ink;
+    font-size: 18px;
+    font-weight: 600;
+}
+
+component Line inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+// A number with a button that appears once it is changed.
+component NumberField inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> enabled;
+    callback save(text: string);
+
+    spacing: 12px;
+    alignment: start;
+
+    field := Field {
+        width: 150px;
+        label: root.label;
+        hidden: false;
+        text: root.value;
+        accepted => {
+            if (root.enabled) {
+                root.save(self.text);
+            }
+        }
+    }
+
+    if field.text != root.value: VerticalLayout {
+        alignment: end;
+
+        Button {
+            text: "Save";
+            kind: ButtonKind.outline;
+            enabled: root.enabled;
+            clicked => {
+                root.save(field.text);
+            }
+        }
+    }
+}
+
+component Choice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> chosen;
+    in property <bool> enabled;
+    callback clicked();
+
+    accessible-role: radio-button;
+    accessible-label: root.title + ". " + root.text;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.pick();
+    }
+    horizontal-stretch: 1;
+    border-radius: Theme.radius;
+    border-width: root.chosen || focus.has-focus ? 2px : 1px;
+    border-color: root.chosen || focus.has-focus ? Theme.accent : Theme.line;
+    background: root.chosen || touch.has-hover ? Theme.side : transparent;
+
+    function pick() {
+        if (root.enabled && !root.chosen) {
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.pick();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.pick();
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 4px;
+        alignment: start;
+
+        Text {
+            text: root.title;
+            color: Theme.ink;
+            font-weight: 600;
+        }
+
+        Note {
+            text: root.text;
+        }
+    }
+}
+
+component StoreRow inherits VerticalLayout {
+    in property <Store> store;
+    in property <bool> enabled;
+    // The vault's own repository, which stays.
+    in property <bool> main;
+    callback save(text: string);
+    callback remove();
+
+    spacing: 10px;
+
+    HorizontalLayout {
+        height: 32px;
+        spacing: 12px;
+
+        Text {
+            text: root.store.name;
+            color: Theme.ink;
+            font-size: 16px;
+            font-weight: 600;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        if root.main: Note {
+            text: "Main";
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+
+        if !root.main: Button {
+            height: 32px;
+            text: "Remove";
+            kind: ButtonKind.quiet;
+            horizontal-stretch: 0;
+            enabled: root.enabled;
+            clicked => {
+                root.remove();
+            }
+        }
+    }
+
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line;
+
+        Rectangle {
+            x: 0px;
+            width: parent.width * min(1, root.store.used);
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+
+    Note {
+        text: root.store.info;
+        color: root.store.away ? Theme.warning : Theme.muted;
+    }
+
+    NumberField {
+        label: "Limit in GiB";
+        value: root.store.limit;
+        enabled: root.enabled;
+        save(text) => {
+            root.save(text);
+        }
+    }
+}
+
+export component StoragePage inherits Rectangle {
+    property <bool> busy: Transfer.stage == Stage.running || Files.working != "";
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 18px;
+
+        HorizontalLayout {
+            height: 44px;
+            spacing: 12px;
+
+            BackButton {
+                label: "Back to the vault";
+                clicked => {
+                    Space.close();
+                }
+            }
+
+            Text {
+                text: "Storage";
+                color: Theme.ink;
+                font-size: 26px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            Note {
+                text: Files.working;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+        }
+
+        if App.problem != "": Note {
+            text: App.problem;
+            color: Theme.warning;
+            font-weight: 500;
+        }
+
+        if Transfer.stage == Stage.running: Note {
+            text: "These settings can be changed once the transfer has ended.";
+        }
+
+        scroll := ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                x: 0px;
+                width: min(scroll.visible-width - 16px, 720px);
+                alignment: start;
+                spacing: 24px;
+                padding-bottom: 24px;
+
+                Section {
+                    text: "Repositories";
+                }
+
+                for store[i] in Space.repos: StoreRow {
+                    store: store;
+                    enabled: !root.busy;
+                    main: i == 0;
+                    save(text) => {
+                        Space.set-limit(i, text);
+                    }
+                    remove => {
+                        Space.remove(i);
+                    }
+                }
+
+                Note {
+                    text: "Each repository can hold up to 2,048 GiB (2 TiB). A limit of 0 keeps new files out of it. Every repository has a copy of the encrypted index, so any of them can restore the vault if the main one is lost.";
+                }
+
+                if !Space.searched: HorizontalLayout {
+                    alignment: start;
+
+                    Button {
+                        text: "Add repository";
+                        kind: ButtonKind.outline;
+                        enabled: !root.busy;
+                        clicked => {
+                            Space.find();
+                        }
+                    }
+                }
+
+                if Space.searched: VerticalLayout {
+                    spacing: 12px;
+
+                    Note {
+                        text: Space.spare.length > 0
+                            ? "Choose a private repository that is not used for anything else."
+                            : "Create a private repository on GitHub, give GHVault access to it, then check again.";
+                    }
+
+                    for name in Space.spare: HorizontalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: name;
+                            color: Theme.ink;
+                            font-weight: 500;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        Button {
+                            text: "Add";
+                            kind: ButtonKind.outline;
+                            horizontal-stretch: 0;
+                            enabled: !root.busy;
+                            clicked => {
+                                Space.add(name);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 20px;
+
+                        Button {
+                            text: "New repository";
+                            kind: ButtonKind.quiet;
+                            clicked => {
+                                Platform.open-url("https://github.com/new?name=my-vault-2&visibility=private");
+                            }
+                        }
+
+                        Button {
+                            text: "Give access";
+                            kind: ButtonKind.quiet;
+                            clicked => {
+                                Platform.open-url(App.access-url);
+                            }
+                        }
+
+                        Button {
+                            text: "Check again";
+                            kind: ButtonKind.quiet;
+                            enabled: !root.busy;
+                            clicked => {
+                                Space.find();
+                            }
+                        }
+                    }
+                }
+
+                Line { }
+
+                Section {
+                    text: "How new files are split";
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+
+                    Choice {
+                        title: "One at a time";
+                        text: "Fill a repository to its limit, then move on to the next.";
+                        chosen: !Space.evenly;
+                        enabled: !root.busy;
+                        clicked => {
+                            Space.set-evenly(false);
+                        }
+                    }
+
+                    Choice {
+                        title: "Spread evenly";
+                        text: "Put each asset in the repository that holds least.";
+                        chosen: Space.evenly;
+                        enabled: !root.busy;
+                        clicked => {
+                            Space.set-evenly(true);
+                        }
+                    }
+                }
+
+                NumberField {
+                    label: "Assets per release";
+                    value: Space.per-release;
+                    enabled: !root.busy;
+                    save(text) => {
+                        Space.set-per-release(text);
+                    }
+                }
+
+                Note {
+                    text: "An asset is up to 2 GiB, and GitHub allows 1,000 in a release. Files that are already stored stay where they are.";
+                }
+            }
+        }
+    }
+}

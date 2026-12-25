@@ -18,7 +18,7 @@ use crate::{
     keys::MasterKey,
     layout::{self, BLOCK_STORED, MAX_BLOCKS, MAX_DATA},
     object::{Kind, ObjectId, Opener},
-    vault::Remote,
+    remote::Remote,
 };
 
 /// Bytes are moved in runs of up to about this many, so that damage to one

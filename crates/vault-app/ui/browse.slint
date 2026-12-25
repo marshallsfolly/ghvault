@@ -1,5 +1,5 @@
 import { AboutSlint, ListView, ScrollView } from "std-widgets.slint";
-import { App, Cell, Confirm, Files, Local, Place, Row, Stage, Transfer } from "app.slint";
+import { App, Cell, Confirm, Files, Local, Place, Row, Space, Stage, Transfer } from "app.slint";
 import { Theme } from "theme.slint";
 import { Body, Button, ButtonKind, Field, Note, Title } from "controls.slint";
 
@@ -23,7 +23,7 @@ component Icon inherits Rectangle {
     }
 }
 
-component BackButton inherits Rectangle {
+export component BackButton inherits Rectangle {
     in property <string> label;
     callback clicked();
 
@@ -718,6 +718,16 @@ component Sidebar inherits Rectangle {
 
         Button {
             height: 40px;
+            text: "Storage";
+            kind: ButtonKind.quiet;
+            align: left;
+            clicked => {
+                Space.open();
+            }
+        }
+
+        Button {
+            height: 40px;
             text: "Lock vault";
             kind: ButtonKind.quiet;
             align: left;
@@ -827,6 +837,15 @@ export component BrowsePage inherits Rectangle {
                     enabled: Transfer.stage != Stage.running && Files.working == "";
                     clicked => {
                         Files.add();
+                    }
+                }
+
+                if root.compact: Button {
+                    height: 44px;
+                    text: "Storage";
+                    kind: ButtonKind.quiet;
+                    clicked => {
+                        Space.open();
                     }
                 }
 

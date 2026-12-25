@@ -17,6 +17,8 @@ use crate::{Error, Result};
 #[derive(Clone)]
 pub struct Repo {
     pub(crate) client: Client,
+    /// GitHub's number for it, or 0 if that is not known.
+    pub(crate) id: u64,
     /// `owner/name`
     name: String,
     branch: String,
@@ -25,6 +27,9 @@ pub struct Repo {
 /// A repository the user has let the app use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoInfo {
+    /// Stays the same when it is renamed. Missing from old settings files.
+    #[serde(default)]
+    pub id: u64,
     pub full_name: String,
     pub private: bool,
     pub default_branch: String,
@@ -132,6 +137,7 @@ impl Repo {
     pub fn new(client: Client, info: &RepoInfo) -> Self {
         Self {
             client,
+            id: info.id,
             name: info.full_name.clone(),
             branch: info.default_branch.clone(),
         }
@@ -267,8 +273,16 @@ impl Repo {
         self.client.get_all(&path, "")
     }
 
+    pub(crate) fn delete_release(&self, release: u64) -> Result<()> {
+        self.delete(&format!("/releases/{release}"))
+    }
+
     pub(crate) fn delete_asset(&self, asset: u64) -> Result<()> {
-        let url = self.url(&format!("/releases/assets/{asset}"));
+        self.delete(&format!("/releases/assets/{asset}"))
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        let url = self.url(path);
         match self.client.send(Method::DELETE, &url, JSON, None) {
             Ok(_) | Err(Error::Http { status: 404, .. }) => Ok(()),
             Err(e) => Err(e),

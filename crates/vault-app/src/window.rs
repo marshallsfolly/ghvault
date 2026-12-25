@@ -16,6 +16,7 @@ use vault_core::{
     github::pace::Cancel,
     index::{Entry, check_path},
     layout::MAX_DATA,
+    storage::{Fill, MAX_LIMIT, MAX_PER_RELEASE, Split, Storage},
 };
 use zeroize::Zeroizing;
 
@@ -26,7 +27,10 @@ use crate::{
     passphrase,
     storage::save_recovery_key,
     transfer::{Job, Meter, Report, time_left},
-    ui::{App, Cell, Confirm, Files, Local, MainWindow, Page, Place, Repo, Row, Stage, Transfer},
+    ui::{
+        App, Cell, Confirm, Files, Local, MainWindow, Page, Place, Repo, Row, Space, Stage, Store,
+        Transfer,
+    },
 };
 
 /// How often the progress of a transfer is redrawn.
@@ -53,6 +57,9 @@ enum Pending {
     Upload(Plan),
     Remove(Vec<String>),
     Compact(Waste),
+    /// Takes out a repository by its number and name, after moving this many
+    /// bytes.
+    RemoveRepo(u64, String, u64),
 }
 
 #[derive(Default)]
@@ -72,7 +79,8 @@ struct Chooser {
 pub struct Ui {
     send: Box<dyn Fn(Command)>,
     browser: Browser,
-    limit: u64,
+    storage: Storage,
+    stores: Rc<VecModel<Store>>,
     cells: Rc<VecModel<Cell>>,
     rows: Rc<VecModel<Row>>,
     waste: Option<Waste>,
@@ -136,10 +144,15 @@ pub fn attach(window: &MainWindow, send: impl Fn(Command) + 'static) {
     window
         .global::<Files>()
         .set_rows(ModelRc::from(rows.clone()));
+    let stores = Rc::new(VecModel::default());
+    window
+        .global::<Space>()
+        .set_repos(ModelRc::from(stores.clone()));
     UI.set(Some(Ui {
         send: Box::new(send),
         browser: Browser::default(),
-        limit: 0,
+        storage: Storage::default(),
+        stores,
         cells,
         rows,
         waste: None,
@@ -338,6 +351,63 @@ fn connect_browser(window: &MainWindow) {
         (ui.send)(Command::Lock);
     }));
 
+    let space = window.global::<Space>();
+    space.on_open(on(window, |ui, window| ui.open_storage(window)));
+    space.on_close(on(window, |_, window| {
+        let app = window.global::<App>();
+        app.set_problem("".into());
+        app.set_page(Page::Open);
+    }));
+    space.on_find(on(window, |ui, window| {
+        ui.change_storage(window, "Looking for repositories", Command::FindSpare);
+    }));
+    let weak = window.as_weak();
+    space.on_add(move |name| {
+        let Some(window) = weak.upgrade() else { return };
+        with(|ui| ui.change_storage(&window, "Adding", Command::AddRepo(name.into())));
+    });
+    space.on_remove(on_row(window, |ui, window, row| {
+        ui.ask_to_remove_repo(window, row);
+    }));
+    let weak = window.as_weak();
+    space.on_set_limit(move |row, text| {
+        let (Some(window), Ok(row)) = (weak.upgrade(), usize::try_from(row)) else {
+            return;
+        };
+        with(|ui| ui.set_limit(&window, row, &text));
+    });
+    let weak = window.as_weak();
+    space.on_set_evenly(move |evenly| {
+        let Some(window) = weak.upgrade() else { return };
+        with(|ui| {
+            let fill = match evenly {
+                true => Fill::Evenly,
+                false => Fill::InOrder,
+            };
+            let split = Split {
+                fill,
+                ..ui.storage.split
+            };
+            ui.change_storage(&window, "Saving", Command::SetSplit(split));
+        });
+    });
+    let weak = window.as_weak();
+    space.on_set_per_release(move |text| {
+        let Some(window) = weak.upgrade() else { return };
+        with(|ui| match whole_number(&text) {
+            Some(n @ 1..=MAX_PER_RELEASE) => {
+                let split = Split {
+                    per_release: n,
+                    ..ui.storage.split
+                };
+                ui.change_storage(&window, "Saving", Command::SetSplit(split));
+            }
+            _ => window
+                .global::<App>()
+                .set_problem("A release can hold from 1 to 1,000 assets.".into()),
+        });
+    });
+
     let transfer = window.global::<Transfer>();
     transfer.on_cancel(on(window, |ui, window| {
         if let Some(job) = &ui.job {
@@ -393,8 +463,11 @@ fn connect_browser(window: &MainWindow) {
     confirm.on_start(on(window, Ui::confirmed));
     confirm.on_cancel(on(window, |ui, window| {
         ui.scanning.cancel();
-        ui.pending = None;
-        window.global::<App>().set_page(Page::Open);
+        let page = match ui.pending.take() {
+            Some(Pending::RemoveRepo(..)) => Page::Storage,
+            _ => Page::Open,
+        };
+        window.global::<App>().set_page(page);
     }));
 }
 
@@ -438,14 +511,16 @@ impl Ui {
                 app.set_key_file("".into());
                 Page::RecoveryKey
             }
-            Screen::Unlock { repo } => {
+            Screen::Unlock { repo, lost } => {
                 app.set_repo(repo.into());
+                app.set_lost(lost.unwrap_or_default().into());
                 Page::Unlock
             }
             Screen::Open {
                 repo,
                 index,
-                limit,
+                storage,
+                spare,
                 report,
                 reveal,
                 waste,
@@ -454,7 +529,8 @@ impl Ui {
                     .global::<Files>()
                     .set_vault(browse::name(&repo).into());
                 app.set_repo(repo.into());
-                self.limit = limit;
+                self.storage = storage;
+                self.show_storage(window, spare);
                 self.waste = waste;
                 self.browser.set_index(index);
                 if let Some(report) = report {
@@ -464,7 +540,10 @@ impl Ui {
                     self.browser.reveal(&reveal);
                 }
                 self.show_files(window);
-                Page::Open
+                match app.get_page() {
+                    Page::Storage => Page::Storage,
+                    _ => Page::Open,
+                }
             }
         };
         app.set_page(page);
@@ -473,6 +552,8 @@ impl Ui {
     /// Drops what was on screen from a vault that is no longer open.
     fn forget(&mut self, window: &MainWindow) {
         self.browser = Browser::default();
+        self.storage = Storage::default();
+        self.show_storage(window, None);
         self.pending = None;
         self.waste = None;
         self.job = None;
@@ -504,9 +585,10 @@ impl Ui {
             folder => browse::name(folder).into(),
         });
         files.set_empty(browser.index().entries().next().is_none());
-        let stored = browser.stored();
-        files.set_usage(format!("{} of {} limit", size(stored), size(self.limit)).into());
-        files.set_used(stored as f32 / self.limit.max(1) as f32);
+        let used: u64 = self.storage.repos.iter().map(|r| r.used).sum();
+        let limit: u64 = self.storage.repos.iter().map(|r| r.limit).sum();
+        files.set_usage(format!("{} of {} limit", size(used), size(limit)).into());
+        files.set_used(used as f32 / limit.max(1) as f32);
         files.set_waste(match self.waste {
             None => "".into(),
             Some(w) if w.frees > 0 => format!("Compacting would free {}.", size(w.frees)).into(),
@@ -835,10 +917,87 @@ impl Ui {
         );
     }
 
-    /// The limit to ask for if a plan does not fit under the present one.
-    fn limit_for(&self, plan: &Plan) -> Option<u64> {
-        let total = self.browser.stored() + plan.batch.total();
-        (total > self.limit).then(|| total.next_multiple_of(LIMIT_STEP))
+    pub fn open_storage(&mut self, window: &MainWindow) {
+        self.show_storage(window, None);
+        let app = window.global::<App>();
+        app.set_problem("".into());
+        app.set_page(Page::Storage);
+    }
+
+    /// Hands over a change to the storage settings, staying on their page.
+    fn change_storage(&self, window: &MainWindow, what: &str, command: Command) {
+        window.global::<App>().set_problem("".into());
+        window.global::<Files>().set_working(what.into());
+        (self.send)(command);
+    }
+
+    fn set_limit(&self, window: &MainWindow, row: usize, text: &str) {
+        let Some(repo) = self.storage.repos.get(row) else {
+            return;
+        };
+        match whole_number(text).map(|gib| u64::from(gib) << 30) {
+            Some(limit) if limit <= MAX_LIMIT => {
+                let repo = repo.id;
+                self.change_storage(window, "Saving", Command::SetLimit { repo, limit });
+            }
+            _ => window
+                .global::<App>()
+                .set_problem("A limit can be from 0 to 2,048 GiB, which is 2 TiB.".into()),
+        }
+    }
+
+    pub fn ask_to_remove_repo(&mut self, window: &MainWindow, row: usize) {
+        let Some(repo) = self.storage.repos.get(row) else {
+            return;
+        };
+        let (id, name, used) = (repo.id, repo.name.clone(), repo.used);
+        let question = Question {
+            title: format!("Remove {name}?"),
+            info: match used {
+                0 => "Nothing is stored in it.".into(),
+                _ => format!(
+                    "Its files, {}, are downloaded and stored again in your other repositories.",
+                    size(used)
+                ),
+            },
+            note: "Nothing is deleted from it until it is safely stored elsewhere. The repository \
+                   itself stays on GitHub, and you can delete it there afterwards."
+                .into(),
+            action: "Remove",
+        };
+        self.ask(window, &question, Pending::RemoveRepo(id, name, used));
+    }
+
+    fn show_storage(&self, window: &MainWindow, spare: Option<Vec<String>>) {
+        let stores = self.storage.repos.iter().map(|repo| Store {
+            name: repo.name.as_str().into(),
+            info: match repo.reachable {
+                true => {
+                    format!("{} in {}", size(repo.used), count(repo.releases, "release")).into()
+                }
+                false => "Can't be reached. Files in it are unavailable.".into(),
+            },
+            used: repo.used as f32 / repo.limit.max(1) as f32,
+            limit: (repo.limit >> 30).to_string().into(),
+            away: !repo.reachable,
+        });
+        update(&self.stores, stores.collect());
+        let space = window.global::<Space>();
+        space.set_per_release(self.storage.split.per_release.to_string().into());
+        space.set_evenly(self.storage.split.fill == Fill::Evenly);
+        space.set_searched(spare.is_some());
+        let spare = spare.unwrap_or_default();
+        space.set_spare(model(spare.into_iter().map(SharedString::from)));
+    }
+
+    /// The limit to raise, and what to, if a plan does not fit at present.
+    fn limit_for(&self, plan: &Plan) -> Option<(u64, u64)> {
+        self.storage
+            .raise_for(&plan.batch.stored_sizes(), LIMIT_STEP)
+    }
+
+    fn fits(&self, plan: &Plan) -> bool {
+        self.storage.fits(&plan.batch.stored_sizes())
     }
 
     /// Asks whether to go ahead with an upload.
@@ -886,11 +1045,19 @@ impl Ui {
             );
         }
         page.set_warning(match self.limit_for(&plan) {
-            Some(limit) if !plan.is_empty() => {
+            _ if plan.is_empty() || self.fits(&plan) => "".into(),
+            Some((id, limit)) => {
                 page.set_action(format!("Raise limit to {} and upload", size(limit)).into());
-                format!("This goes past your {} limit.", size(self.limit)).into()
+                let repo = self.storage.repos.iter().find(|r| r.id == id);
+                let (name, now) = repo.map_or(("", 0), |r| (r.name.as_str(), r.limit));
+                format!("This goes past the {} limit of {name}.", size(now)).into()
             }
-            _ => "".into(),
+            None => {
+                page.set_action("".into());
+                "Your repositories don't have room for this. Add one or raise a limit in Storage, \
+                 then add these files again."
+                    .into()
+            }
         });
         notes.retain(|n| !n.is_empty());
         page.set_note(notes.join("\n\n").into());
@@ -909,7 +1076,10 @@ impl Ui {
     fn ask(&mut self, window: &MainWindow, question: &Question, pending: Pending) {
         let page = window.global::<Confirm>();
         page.set_scanning(false);
-        page.set_danger(matches!(pending, Pending::Remove(_)));
+        page.set_danger(matches!(
+            pending,
+            Pending::Remove(_) | Pending::RemoveRepo(..)
+        ));
         page.set_packs(model([]));
         page.set_warning("".into());
         page.set_title(question.title.as_str().into());
@@ -986,9 +1156,16 @@ impl Ui {
                 (self.send)(Command::Compact(job.clone()));
                 job
             }
+            Some(Pending::RemoveRepo(id, name, used)) => {
+                let job = Arc::new(Job::empty(&name, used));
+                (self.send)(Command::RemoveRepo(id, job.clone()));
+                job
+            }
             Some(Pending::Upload(plan)) => {
-                if let Some(limit) = self.limit_for(&plan) {
-                    (self.send)(Command::SetLimit(limit));
+                if !self.fits(&plan)
+                    && let Some((repo, limit)) = self.limit_for(&plan)
+                {
+                    (self.send)(Command::SetLimit { repo, limit });
                 }
                 let job = Arc::new(Job::upload(&plan.name, &plan.batch));
                 (self.send)(Command::Upload(plan, job.clone()));
@@ -1077,6 +1254,11 @@ fn folder_row(name: &str) -> Row {
         folder: true,
         ..Row::default()
     }
+}
+
+/// Reads a number that may have commas in it.
+fn whole_number(text: &str) -> Option<u32> {
+    text.trim().replace(',', "").parse().ok()
 }
 
 fn count(n: usize, thing: &str) -> String {

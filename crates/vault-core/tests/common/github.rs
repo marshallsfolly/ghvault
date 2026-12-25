@@ -69,8 +69,17 @@ pub struct Release {
 
 pub type Files = BTreeMap<String, Vec<u8>>;
 
+/// What is in a repository other than `me/vault`.
+#[derive(Default)]
+pub struct Contents {
+    pub commits: Vec<Files>,
+    pub releases: Vec<Release>,
+}
+
 #[derive(Default)]
 pub struct State {
+    /// Other repositories, by name.
+    pub others: BTreeMap<String, Contents>,
     /// Every version of the branch, oldest first.
     pub commits: Vec<Files>,
     /// Which commit the branch shows, if not the newest.
@@ -107,6 +116,14 @@ impl State {
 
     pub fn count(&self, text: &str) -> usize {
         self.log.iter().filter(|l| l.contains(text)).count()
+    }
+
+    /// Puts another repository where `me/vault` is, and the other way round.
+    fn swap(&mut self, name: &str) {
+        let mut other = self.others.remove(name).unwrap_or_default();
+        std::mem::swap(&mut other.commits, &mut self.commits);
+        std::mem::swap(&mut other.releases, &mut self.releases);
+        self.others.insert(name.to_owned(), other);
     }
 
     fn id(&mut self) -> u64 {
@@ -147,7 +164,10 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 pub fn repository(name: &str, private: bool) -> Value {
-    json!({ "full_name": name, "private": private, "default_branch": "main" })
+    let id = name
+        .bytes()
+        .fold(7, |id, b| id * 31 % 1_000_003 + u64::from(b));
+    json!({ "id": id, "full_name": name, "private": private, "default_branch": "main" })
 }
 
 pub struct GitHub {
@@ -224,18 +244,24 @@ impl GitHub {
         Client::with(hosts, "client", self.clock.clone(), store, tokens)
     }
 
-    /// The test repository, seen from a computer that is signed in.
-    pub fn repo(&self) -> Repo {
+    /// A computer that is signed in.
+    pub fn repo_client(&self) -> Client {
         let access = self.state().access;
         let tokens = json!({ "access": format!("access-{access}"), "refresh": "refresh-1", "expires": null });
         let keychain = Keychain::default();
         *keychain.0.lock().unwrap() = Some(serde_json::from_value(tokens).unwrap());
+        self.client(&keychain)
+    }
+
+    /// The test repository, seen from a computer that is signed in.
+    pub fn repo(&self) -> Repo {
         let info = RepoInfo {
+            id: 0,
             full_name: "me/vault".into(),
             private: true,
             default_branch: "main".into(),
         };
-        Repo::new(self.client(&keychain), &info)
+        Repo::new(self.repo_client(), &info)
     }
 }
 
@@ -340,8 +366,8 @@ fn page(items: Vec<Value>, query: &str) -> Vec<Value> {
 
 fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
     let missing = || reply(404, json!({ "message": "Not Found" }));
-    let (method, url) = request.line.split_once(' ').unwrap();
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let (_, url) = request.line.split_once(' ').unwrap();
+    let (path, _) = url.split_once('?').unwrap_or((url, ""));
     let login = request.headers.get("authorization");
 
     if let Some(link) = path.strip_prefix("/cdn/") {
@@ -351,7 +377,8 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
             return reply(403, json!({}));
         }
         let id: u64 = id.parse().unwrap();
-        let mut assets = state.releases.iter().flat_map(|r| &r.assets);
+        let others = state.others.values().flat_map(|o| &o.releases);
+        let mut assets = state.releases.iter().chain(others).flat_map(|r| &r.assets);
         let Some(asset) = assets.find(|a| a.id == id) else {
             return missing();
         };
@@ -402,15 +429,51 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
         "/user/installations/7/repositories" => {
             return ok(json!({ "repositories": state.repositories }));
         }
-        "/graphql" => return commit(&request.body, state),
+        "/graphql" => {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let name = &body["variables"]["input"]["branch"]["repositoryNameWithOwner"];
+            let name = name.as_str().unwrap();
+            if name == "me/vault" {
+                return commit(&body, state);
+            }
+            state.swap(name);
+            let reply = commit(&body, state);
+            state.swap(name);
+            return reply;
+        }
         _ => {}
     }
 
-    if let Some(rest) = path.strip_prefix("/uploads/repos/me/vault/releases/") {
+    let upload = path.strip_prefix("/uploads");
+    let rest = upload.unwrap_or(path).strip_prefix("/repos/").unwrap();
+    let mut parts = rest.splitn(3, '/');
+    let name = format!("{}/{}", parts.next().unwrap(), parts.next().unwrap());
+    let rest = parts.next().unwrap();
+    if name == "me/vault" {
+        return in_repo(request, state, base, rest, upload.is_some());
+    }
+    if !state.repositories.iter().any(|r| r["full_name"] == *name) {
+        return missing();
+    }
+    state.swap(&name);
+    let reply = in_repo(request, state, base, rest, upload.is_some());
+    state.swap(&name);
+    reply
+}
+
+/// Answers about the repository that is in `state` itself. `path` is within it.
+fn in_repo(request: &Request, state: &mut State, base: &str, path: &str, upload: bool) -> Reply {
+    let missing = || reply(404, json!({ "message": "Not Found" }));
+    let (method, url) = request.line.split_once(' ').unwrap();
+    let (_, query) = url.split_once('?').unwrap_or((url, ""));
+    if upload {
+        let rest = path.strip_prefix("releases/").unwrap();
         let release: u64 = rest.strip_suffix("/assets").unwrap().parse().unwrap();
         let name = query.strip_prefix("name=").unwrap().to_owned();
         let id = state.id();
-        let release = state.releases.iter_mut().find(|r| r.id == release).unwrap();
+        let Some(release) = state.releases.iter_mut().find(|r| r.id == release) else {
+            return missing();
+        };
         if release.assets.len() >= 1000 || release.assets.iter().any(|a| a.name == name) {
             return reply(422, json!({ "message": "Validation Failed" }));
         }
@@ -425,11 +488,7 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
         return reply(201, described);
     }
 
-    let parts: Vec<&str> = path
-        .strip_prefix("/repos/me/vault/")
-        .unwrap()
-        .split('/')
-        .collect();
+    let parts: Vec<&str> = path.split('/').collect();
     let shown = state.shown.or(state.commits.len().checked_sub(1));
     match (method, parts.as_slice()) {
         ("GET", ["git", "ref", "heads", "main"]) => match shown {
@@ -489,6 +548,14 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
             headers: vec![("Location", format!("{base}/cdn/{}/{id}", state.links))],
             body: Vec::new(),
         },
+        ("DELETE", ["releases", id]) => {
+            state.releases.retain(|r| r.id.to_string() != *id);
+            Reply {
+                status: 204,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
         ("DELETE", ["releases", "assets", id]) => {
             for release in &mut state.releases {
                 release.assets.retain(|a| a.id.to_string() != *id);
@@ -503,10 +570,8 @@ fn answer(request: &Request, state: &mut State, base: &str) -> Reply {
     }
 }
 
-fn commit(body: &[u8], state: &mut State) -> Reply {
-    let body: Value = serde_json::from_slice(body).unwrap();
+fn commit(body: &Value, state: &mut State) -> Reply {
     let input = &body["variables"]["input"];
-    assert_eq!(input["branch"]["repositoryNameWithOwner"], "me/vault");
     assert_eq!(input["branch"]["branchName"], "main");
     let newest = format!("commit-{}", state.commits.len() - 1);
     if input["expectedHeadOid"] != newest.as_str() {

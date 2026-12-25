@@ -14,7 +14,7 @@ use github::{Fault, GitHub, repository};
 use vault_app::{
     flow::{Command, Flow, Screen, Secret, View},
     local::{Plan, plan},
-    storage::{DEFAULT_LIMIT, Folders, save_recovery_key},
+    storage::{Folders, save_recovery_key},
     transfer::{Job, Report},
 };
 use vault_core::{
@@ -22,6 +22,7 @@ use vault_core::{
     github::{INSTALL_URL, pace::Cancel},
     index::{Entry, Index},
     login::LoginFile,
+    storage::{DEFAULT_LIMIT, Fill, HOME, MAX_LIMIT, Split, Storage},
 };
 
 const PASSPHRASE: &str = "orbit velvet canyon mango thirteen";
@@ -95,6 +96,7 @@ fn choose() -> Command {
 fn unlock() -> Screen {
     Screen::Unlock {
         repo: "me/vault".into(),
+        lost: None,
     }
 }
 
@@ -313,14 +315,14 @@ fn tree(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     found
 }
 
-fn opened(screen: Screen) -> (Arc<Index>, u64, Option<Report>) {
+fn opened(screen: Screen) -> (Arc<Index>, Storage, Option<Report>) {
     match screen {
         Screen::Open {
             index,
-            limit,
+            storage,
             report,
             ..
-        } => (index, limit, report),
+        } => (index, storage, report),
         other => panic!("{other:?}"),
     }
 }
@@ -526,7 +528,10 @@ fn adding_an_unfinished_file_again_carries_on() {
     let Some(Entry::Partial(partial)) = index.get("big.bin") else {
         panic!("{:?}", index.get("big.bin"));
     };
-    assert_eq!(partial.stored(), 1 << 20);
+    // Whichever of the three got through, the last being shorter.
+    let stored = partial.stored();
+    let last = data.len() as u64 % (1 << 20);
+    assert!(stored == 1 << 20 || stored == last, "{stored}");
 
     // It cannot be downloaded yet, which is said rather than ignored.
     let to = user_folder("unfinished-to");
@@ -535,7 +540,7 @@ fn adding_an_unfinished_file_again_carries_on() {
 
     let plan = scan(&[path], "", &index);
     assert_eq!((plan.resumed, plan.already), (1, 0));
-    assert_eq!(plan.batch.total(), data.len() as u64 - (1 << 20));
+    assert_eq!(plan.batch.total(), data.len() as u64 - stored);
     let (index, report) = computer.upload(plan);
     assert_eq!(report.title, "big.bin is stored");
     assert_eq!(index.entries().count(), 1);
@@ -577,13 +582,91 @@ fn a_repository_added_on_github_is_picked_up_by_itself() {
 }
 
 #[test]
-fn the_size_limit_is_remembered() {
+fn storage_settings_are_kept_in_the_vault() {
     let github = GitHub::start();
-    let mut computer = Computer::new(&github, "limit");
+    let mut computer = Computer::new(&github, "storage");
     set_up(&mut computer);
-    let raised = DEFAULT_LIMIT * 2;
-    assert_eq!(opened(computer.go(Command::SetLimit(raised))).1, raised);
-    computer.restart(&github);
-    let screen = computer.go(Command::Unlock(secret(PASSPHRASE)));
-    assert_eq!(opened(screen).1, raised);
+    github
+        .state()
+        .repositories
+        .extend([repository("me/more", true), repository("me/public", false)]);
+    let screen = computer.go(Command::FindSpare);
+    let Screen::Open { storage, spare, .. } = screen else {
+        panic!("{screen:?}");
+    };
+    assert_eq!(storage.repos[0].limit, DEFAULT_LIMIT);
+    assert_eq!(storage.split.per_release, 1000);
+    assert_eq!(spare, Some(vec!["me/more".to_owned()]));
+
+    computer.go(Command::AddRepo("me/more".into()));
+    let split = Split {
+        per_release: 3,
+        fill: Fill::Evenly,
+    };
+    computer.go(Command::SetSplit(split));
+    let raise = |limit| Command::SetLimit { repo: HOME, limit };
+    let (screen, _) = computer.fails(raise(MAX_LIMIT + 1));
+    assert_eq!(opened(screen).1.repos[0].limit, DEFAULT_LIMIT);
+    let changed = opened(computer.go(raise(MAX_LIMIT))).1;
+
+    let mut other = Computer::new(&github, "storage-2");
+    other.connect();
+    other.go(choose());
+    let found = opened(other.go(Command::Unlock(secret(PASSPHRASE)))).1;
+    assert_eq!(found, changed);
+    assert_eq!(found.repos[0].limit, MAX_LIMIT);
+    assert_eq!(found.repos[1].limit, DEFAULT_LIMIT);
+    assert_eq!(found.split, split);
+
+    // A repository with a vault of its own leaves the open one alone.
+    let files = [("vault.json".to_owned(), b"{}".to_vec())];
+    let mut state = github.state();
+    state.repositories.push(repository("me/other", true));
+    let taken = state.others.entry("me/other".into()).or_default();
+    taken.commits.push(files.into());
+    drop(state);
+    computer.go(Command::FindSpare);
+    let (screen, problem) = computer.fails(Command::AddRepo("me/other".into()));
+    assert!(problem.contains("vault of its own"), "{problem}");
+    assert_eq!(opened(screen).1.repos.len(), 2);
+}
+
+#[test]
+fn repositories_can_be_removed_and_can_replace_a_lost_one() {
+    let github = GitHub::start();
+    let mut computer = Computer::new(&github, "repos-come-and-go");
+    set_up(&mut computer);
+    let more = ["me/b", "me/c"].map(|name| repository(name, true));
+    github.state().repositories.extend(more);
+    computer.go(Command::FindSpare);
+    computer.go(Command::AddRepo("me/b".into()));
+    let (_, storage, _) = opened(computer.go(Command::AddRepo("me/c".into())));
+    let job = Arc::new(Job::empty("me/c", 0));
+    let id = storage.repos[2].id;
+    let (_, storage, report) = opened(computer.go(Command::RemoveRepo(id, job)));
+    assert_eq!(report.unwrap().title, "me/c is removed");
+    assert_eq!(storage.repos.len(), 2);
+
+    // Choosing the extra repository leads to the main one, while there is one.
+    let mut other = Computer::new(&github, "repos-come-and-go-2");
+    other.connect();
+    assert_eq!(other.go(Command::ChooseRepo("me/b".into())), unlock());
+
+    github.state().repositories.remove(0);
+    other.go(Command::ListRepos);
+    let screen = other.go(Command::ChooseRepo("me/b".into()));
+    let restoring = Screen::Unlock {
+        repo: "me/b".into(),
+        lost: Some("me/vault".into()),
+    };
+    assert_eq!(screen, restoring);
+    let (screen, _) = other.fails(Command::Unlock(secret("wrong")));
+    assert_eq!(screen, restoring);
+    let (_, storage, _) = opened(other.go(Command::Unlock(secret(PASSPHRASE))));
+    assert_eq!(storage.repos.len(), 1);
+    assert_eq!(storage.repos[0].name, "me/b");
+    // Remembered as an ordinary vault.
+    other.restart(&github);
+    let screen = other.go(Command::Unlock(secret(PASSPHRASE)));
+    assert_eq!(opened(screen).1, storage);
 }

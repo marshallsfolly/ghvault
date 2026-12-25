@@ -15,7 +15,9 @@ pub mod layout;
 pub mod login;
 pub mod object;
 pub mod read;
+mod remote;
 pub mod segment;
+pub mod storage;
 pub mod vault;
 
 pub use error::{Error, Result};

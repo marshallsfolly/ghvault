@@ -462,11 +462,16 @@ export component UnlockPage inherits PageLayout {
     forward-focus: key;
 
     Title {
-        text: "Your vault is locked";
+        text: App.lost == "" ? "Your vault is locked" : "Restore your vault";
     }
 
     Body {
         text: App.repo + ". Your passphrase never leaves this computer.";
+    }
+
+    if App.lost != "": Note {
+        text: "The main repository of this vault, " + App.lost + ", can't be found. If it still exists, go back and give GHVault access to it. Otherwise continue, and this repository becomes the main one. Files that were only in the lost one can't be recovered.";
+        color: Theme.warning;
     }
 
     key := Field {
@@ -478,7 +483,7 @@ export component UnlockPage inherits PageLayout {
     }
 
     Button {
-        text: "Unlock vault";
+        text: App.lost == "" ? "Unlock vault" : "Restore and unlock";
         enabled: key.text != "";
         clicked => {
             root.submit();

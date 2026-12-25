@@ -1,5 +1,5 @@
 //! What the app keeps on this computer, besides the encrypted login: which
-//! repository was used last, and where files go.
+//! repository was used last.
 
 use std::{
     fs,
@@ -13,12 +13,7 @@ use vault_core::{Error, Result, github::repo::RepoInfo};
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Settings {
     pub repo: Option<RepoInfo>,
-    /// Most bytes to store, so that nobody fills GitHub by accident.
-    #[serde(default)]
-    pub limit: Option<u64>,
 }
-
-pub const DEFAULT_LIMIT: u64 = 500 << 30;
 
 /// Folders the app may write to.
 #[derive(Clone)]

@@ -17,6 +17,7 @@ enum Kind {
     Upload(Arc<Batch>),
     Download,
     Compact,
+    Empty,
 }
 
 pub struct Job {
@@ -62,11 +63,20 @@ impl Job {
         }
     }
 
+    /// Moving `size` bytes out of the repository `name`.
+    pub fn empty(name: &str, size: u64) -> Self {
+        Self {
+            kind: Kind::Empty,
+            ..Self::download(name, size)
+        }
+    }
+
     pub fn title(&self) -> String {
         match self.kind {
             Kind::Upload(_) => format!("Uploading {}", self.name),
             Kind::Download => format!("Downloading {}", self.name),
             Kind::Compact => "Compacting your vault".into(),
+            Kind::Empty => format!("Removing {}", self.name),
         }
     }
 
@@ -77,6 +87,7 @@ impl Job {
                 "If this stops, finished assets are kept. Add the same files again to carry on."
             }
             Kind::Download => "",
+            Kind::Empty => "Files are deleted from it only after they are stored again.",
             Kind::Compact => "Old assets are deleted only after their contents are stored again.",
         }
     }

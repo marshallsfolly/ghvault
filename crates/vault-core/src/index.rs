@@ -7,7 +7,11 @@ use std::{collections::BTreeMap, ops::Range};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, layout, object::ObjectId};
+use crate::{
+    Error, Result, layout,
+    object::ObjectId,
+    storage::{DEFAULT_LIMIT, HOME, MAX_LIMIT, Split, StoreRepo},
+};
 
 /// A run of plaintext bytes inside one asset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +129,14 @@ pub enum Change {
     Repoint {
         moves: Vec<Moved>,
     },
+    /// Adds a repository to keep assets in, or changes the limit of one.
+    SetRepo(StoreRepo),
+    /// Changes how later assets are spread out.
+    SetSplit(Split),
+    /// Stops keeping assets in a repository, which has none by now.
+    DropRepo {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +151,10 @@ pub struct Asset {
 pub struct Index {
     entries: BTreeMap<String, Entry>,
     assets: BTreeMap<ObjectId, Asset>,
+    /// In the order they were added. The vault's own is here only if its limit
+    /// was changed.
+    repos: Vec<StoreRepo>,
+    split: Split,
 }
 
 /// Rejects paths that could escape the folder a vault is restored into.
@@ -211,8 +227,27 @@ impl Index {
         self.assets.iter().map(|(id, a)| (*id, *a))
     }
 
+    /// Where assets may be, starting with the vault's own repository.
+    pub fn repos(&self) -> Vec<StoreRepo> {
+        let own = self.repos.iter().find(|r| r.id == HOME);
+        let own = own.cloned().unwrap_or(StoreRepo {
+            id: HOME,
+            name: String::new(),
+            limit: DEFAULT_LIMIT,
+        });
+        let others = self.repos.iter().filter(|r| r.id != HOME);
+        std::iter::once(own).chain(others.cloned()).collect()
+    }
+
+    pub fn split(&self) -> Split {
+        self.split
+    }
+
     /// The changes that rebuild this index from nothing.
     pub fn snapshot(&self) -> impl Iterator<Item = Change> {
+        // Left out while they are the default, which older versions can read.
+        let split = (self.split != Split::default()).then_some(Change::SetSplit(self.split));
+        let repos = self.repos.iter().cloned().map(Change::SetRepo);
         let assets = self
             .assets()
             .map(|(id, a)| Change::AddAsset { id, len: a.len });
@@ -220,7 +255,7 @@ impl Index {
             path: path.to_owned(),
             entry: entry.clone(),
         });
-        assets.chain(entries)
+        repos.chain(split).chain(assets).chain(entries)
     }
 
     fn is_file(&self, path: &str) -> bool {
@@ -356,6 +391,23 @@ impl Index {
                 }
             }
             Change::Repoint { moves } => self.repoint(moves)?,
+            Change::SetRepo(repo) => {
+                if repo.limit > MAX_LIMIT {
+                    return Err(Error::BadLength);
+                }
+                match self.repos.iter_mut().find(|r| r.id == repo.id) {
+                    Some(known) => *known = repo.clone(),
+                    None => self.repos.push(repo.clone()),
+                }
+            }
+            Change::SetSplit(split) => {
+                split.check()?;
+                self.split = *split;
+            }
+            Change::DropRepo { id } => {
+                let known = self.repos.iter().position(|r| r.id == *id && *id != HOME);
+                self.repos.remove(known.ok_or(Error::Conflict)?);
+            }
         }
         Ok(())
     }
@@ -453,7 +505,13 @@ impl Index {
                 })
             };
             let adapted = match change {
-                Change::Repoint { .. } => Some(change.clone()),
+                Change::Repoint { .. } | Change::SetRepo(_) | Change::SetSplit(_) => {
+                    Some(change.clone())
+                }
+                Change::DropRepo { id } => {
+                    let known = now.repos.iter().any(|r| r.id == *id);
+                    known.then(|| change.clone())
+                }
                 Change::AddAsset { id, .. } => now.asset(*id).is_none().then(|| change.clone()),
                 Change::DropAsset { id } => now
                     .asset(*id)
