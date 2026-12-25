@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the command line program, to be run in the dev shell:
-#   dist/ghvault-cli-<version>-x86_64-linux        static, for any distribution
+#   dist/ghvault-cli-<version>-x86_64-linux.tar.gz   static, for any distribution
 #   dist/ghvault-cli-<version>-x86_64-windows.exe
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,7 +17,8 @@ if readelf -ld "$program" | grep -E 'INTERP|NEEDED'; then
     exit 1
 fi
 check_private "$program"
-cp "$program" "dist/ghvault-cli-$version-x86_64-linux"
+# Downloading a bare program would lose that it can be run.
+pack_program "$program" "dist/ghvault-cli-$version-x86_64-linux.tar.gz"
 
 target=x86_64-pc-windows-gnu
 # The Rust compiler calls dlltool, which sits beside the Windows compiler.

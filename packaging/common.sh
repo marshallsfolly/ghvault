@@ -15,3 +15,9 @@ check_private() {
         exit 1
     fi
 }
+
+# Puts one program in an archive, without saying who made it.
+pack_program() {
+    tar -C "$(dirname "$1")" --uid 0 --gid 0 -czf "$2" "$(basename "$1")" 2>/dev/null ||
+        tar -C "$(dirname "$1")" --owner=0 --group=0 -czf "$2" "$(basename "$1")"
+}

@@ -28,6 +28,11 @@ GitHub can still see how many assets there are, their rounded sizes and when the
 were uploaded. The [vault format](docs/vault-format.md) has the details. The
 design has not been independently audited.
 
+## Download
+
+The [releases](https://github.com/marshallsfolly/ghvault/releases) have the app and
+the command line for Linux, Windows and macOS. Nothing has to be installed first.
+
 ## Running it with Nix
 
 ```sh
@@ -79,8 +84,8 @@ packaging/windows.sh             # dist/GHVault-<version>-x86_64.exe
 packaging/cli.sh                 # dist/ghvault-cli-<version>-…, for Linux and Windows
 ```
 
-The macOS app is built by the "macOS app" workflow, or with `packaging/macos.sh`
-on a Mac. Builds are not signed by a registered developer, so Windows and macOS
+The "Release" workflow builds all of them, and `packaging/macos.sh` for macOS, on
+GitHub's machines. Pushing a tag such as `v0.1.0` publishes them. Builds are not signed by a registered developer, so Windows and macOS
 warn before opening them.
 
 ## Code
