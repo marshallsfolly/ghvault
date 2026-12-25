@@ -65,7 +65,7 @@ jobs:
         run: |
           & (Get-Item ghvault-cli-*-windows.exe) --version
           if ($LASTEXITCODE) { exit 1 }
-          $app = Start-Process (Get-Item GHVault-*.exe) -PassThru
+          $app = Start-Process (Get-Item GHVault-[0-9]*.exe) -PassThru
           Start-Sleep 15
           $app.Refresh()
           if ($app.HasExited) { "the app closed by itself: $($app.ExitCode)"; exit 1 }
